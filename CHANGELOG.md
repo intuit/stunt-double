@@ -11,6 +11,16 @@ file records notable unreleased changes and release summaries.
 
 ## [Unreleased]
 
+### Added
+
+- **Per-scenario, per-thread and per-invocation call filtering**: `CallRecord`
+  records the LangGraph `thread_id` and `configurable["invocation_id"]`,
+  `get_calls()` and `call_count()` take `scenario_id`, `thread_id` and
+  `invocation_id` filters, and `CallRecorder.for_scenario()` / `for_thread()` /
+  `for_invocation()` return a recorder with only those calls, so one recorder
+  shared by concurrent runs can be asserted on per run. `CallRecord.to_dict()`
+  and `CallRecorder.to_dicts()` export calls as JSON-serializable dicts.
+
 ## [2.2.0]
 
 This release brings together the changes since 2.1.2: remote MCP discovery and

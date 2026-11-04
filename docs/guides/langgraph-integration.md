@@ -419,8 +419,9 @@ recorder = CallRecorder()
 | Method | Description | Example |
 |--------|-------------|---------|
 | `was_called(tool, **args)` | Check if tool was called (optionally with specific args) | `recorder.was_called("get_customer", customer_id="123")` |
-| `call_count(tool)` | Get number of calls to a tool | `recorder.call_count("list_bills")` |
-| `get_calls(tool=None)` | Get list of `CallRecord` objects | `recorder.get_calls("get_customer")` |
+| `call_count(tool=None, *, scenario_id=None, thread_id=None, invocation_id=None)` | Get number of calls, optionally for one tool, scenario, thread or invocation | `recorder.call_count("list_bills")` |
+| `get_calls(tool=None, *, scenario_id=None, thread_id=None, invocation_id=None)` | Get list of `CallRecord` objects, optionally for one tool, scenario, thread or invocation | `recorder.get_calls("get_customer", thread_id="run-a")` |
+| `for_thread(thread_id)` / `for_scenario(scenario_id)` / `for_invocation(invocation_id)` | Recorder with only that thread's, scenario's or invocation's calls | `recorder.for_thread("run-a").assert_called_once("list_bills")` |
 | `get_last_call(tool)` | Get the most recent call | `recorder.get_last_call("list_bills")` |
 | `get_first_call(tool)` | Get the first call | `recorder.get_first_call("get_customer")` |
 | `get_args(tool, index=-1)` | Get arguments from a specific call | `recorder.get_args("get_customer", 0)` |
@@ -456,6 +457,8 @@ Each recorded call is a `CallRecord` with these properties:
 | `duration_ms` | Call duration in milliseconds | `5.2` |
 | `timestamp` | Unix timestamp when call was made | `1704567890.123` |
 | `scenario_id` | Scenario ID from metadata | `"test-001"` or `None` |
+| `thread_id` | LangGraph thread ID from `config["configurable"]` | `"run-a"` or `None` |
+| `invocation_id` | `config["configurable"]["invocation_id"]` | `"attempt-2"` or `None` |
 
 #### Examples
 

@@ -1210,3 +1210,160 @@ class TestDefaultRegistryAndWrapper:
         finally:
             # Clean up
             default_registry.unregister("default_registry_tool")
+
+
+class TestRecorderIdentity:
+    """The wrapper records which thread each call came from (#65)."""
+
+    def _graph(self, recorder):
+        """A graph that runs the (mocked) ping tool once, sharing one recorder across invocations."""
+        from langchain_core.tools import tool
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+
+        from stuntdouble import MockToolsRegistry
+        from stuntdouble.wrapper import create_mockable_tool_wrapper
+
+        @tool
+        def ping(x: str) -> str:
+            """Real tool, must not run."""
+            raise AssertionError("Real tool should not be called")
+
+        registry = MockToolsRegistry()
+        registry.register("ping", mock_fn=lambda md: lambda **kw: f"pong {kw['x']}")
+        wrapper = create_mockable_tool_wrapper(registry, recorder=recorder)
+
+        builder = StateGraph(MessagesState)
+        builder.add_node("tools", ToolNode([ping], awrap_tool_call=wrapper))
+        builder.add_edge(START, "tools")
+        builder.add_edge("tools", END)
+        return builder.compile()
+
+    def _invoke(self, graph, x, configurable):
+        from langchain_core.messages import AIMessage
+
+        model_call = AIMessage(content="", tool_calls=[{"name": "ping", "args": {"x": x}, "id": f"call-{x}"}])
+        return graph.ainvoke({"messages": [model_call]}, config={"configurable": configurable})
+
+    def test_concurrent_invocations_with_different_threads_share_one_recorder(self):
+        from stuntdouble import CallRecorder
+
+        recorder = CallRecorder()
+        graph = self._graph(recorder)
+
+        async def run_both():
+            await asyncio.gather(
+                self._invoke(graph, "a", {"thread_id": "t1", "scenario_metadata": {"scenario_id": "s1"}}),
+                self._invoke(graph, "b", {"thread_id": "t2", "scenario_metadata": {"scenario_id": "s2"}}),
+            )
+
+        run_async(run_both())
+
+        assert recorder.call_count() == 2
+        t1, t2 = recorder.for_thread("t1"), recorder.for_thread("t2")
+        t1.assert_called_once("ping")
+        t1.assert_called_with("ping", x="a")
+        t1.assert_not_called("other")
+        t2.assert_called_once("ping")
+        t2.assert_called_with("ping", x="b")
+        assert [c.scenario_id for c in t1.calls] == ["s1"]
+        assert [c.thread_id for c in recorder.for_scenario("s2").calls] == ["t2"]
+
+    def test_two_invocations_on_one_thread_with_the_same_scenario_are_both_returned(self):
+        from stuntdouble import CallRecorder
+
+        recorder = CallRecorder()
+        graph = self._graph(recorder)
+        configurable = {"thread_id": "t1", "scenario_metadata": {"scenario_id": "s1"}}
+
+        run_async(self._invoke(graph, "first", configurable))
+        run_async(self._invoke(graph, "second", configurable))
+
+        assert [c.args for c in recorder.get_calls(thread_id="t1", scenario_id="s1")] == [
+            {"x": "first"},
+            {"x": "second"},
+        ]
+
+    def test_invocation_id_tells_apart_two_invocations_on_one_thread(self):
+        from stuntdouble import CallRecorder
+
+        recorder = CallRecorder()
+        graph = self._graph(recorder)
+        scenario = {"scenario_id": "s1"}
+
+        run_async(
+            self._invoke(graph, "first", {"thread_id": "t1", "invocation_id": "i1", "scenario_metadata": scenario})
+        )
+        run_async(
+            self._invoke(graph, "second", {"thread_id": "t1", "invocation_id": "i2", "scenario_metadata": scenario})
+        )
+
+        assert recorder.for_thread("t1").call_count("ping") == 2
+        first, second = recorder.for_invocation("i1"), recorder.for_invocation("i2")
+        first.assert_called_once("ping")
+        first.assert_called_with("ping", x="first")
+        second.assert_called_once("ping")
+        second.assert_called_with("ping", x="second")
+        assert [(c.thread_id, c.invocation_id) for c in recorder.calls] == [("t1", "i1"), ("t1", "i2")]
+
+    def test_invocation_id_that_is_not_a_string_is_recorded_as_one(self):
+        from stuntdouble import CallRecorder
+
+        recorder = CallRecorder()
+        graph = self._graph(recorder)
+
+        run_async(self._invoke(graph, "a", {"invocation_id": 3, "scenario_metadata": {"scenario_id": "s1"}}))
+
+        assert recorder.calls[0].invocation_id == "3"
+        assert recorder.calls[0].thread_id is None
+
+    def test_call_without_a_thread_id_is_still_recorded(self):
+        from stuntdouble import CallRecorder
+
+        recorder = CallRecorder()
+        graph = self._graph(recorder)
+
+        run_async(self._invoke(graph, "a", {"scenario_metadata": {"scenario_id": "s1"}}))
+
+        (call,) = recorder.calls
+        assert call.thread_id is None
+        assert call.invocation_id is None
+        assert call.scenario_id == "s1"
+        assert recorder.get_calls(thread_id="t1") == []
+
+    def test_thread_id_that_is_not_a_string_is_recorded_as_one(self):
+        from stuntdouble import CallRecorder
+
+        recorder = CallRecorder()
+        graph = self._graph(recorder)
+
+        run_async(self._invoke(graph, "a", {"thread_id": 7, "scenario_metadata": {"scenario_id": "s1"}}))
+
+        assert recorder.calls[0].thread_id == "7"
+
+    def test_real_tool_call_without_scenario_metadata_records_the_thread(self):
+        from langchain_core.tools import tool
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+
+        from stuntdouble import CallRecorder, MockToolsRegistry
+        from stuntdouble.wrapper import create_mockable_tool_wrapper
+
+        @tool
+        def ping(x: str) -> str:
+            """Real tool."""
+            return x
+
+        recorder = CallRecorder()
+        wrapper = create_mockable_tool_wrapper(MockToolsRegistry(), recorder=recorder)
+        builder = StateGraph(MessagesState)
+        builder.add_node("tools", ToolNode([ping], awrap_tool_call=wrapper))
+        builder.add_edge(START, "tools")
+        builder.add_edge("tools", END)
+
+        run_async(self._invoke(builder.compile(), "a", {"thread_id": "t1"}))
+
+        (call,) = recorder.calls
+        assert call.was_mocked is False
+        assert call.scenario_id is None
+        assert call.thread_id == "t1"

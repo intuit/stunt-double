@@ -25,6 +25,7 @@ Example:
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,9 @@ class CallRecord:
         duration_ms: Duration of the call in milliseconds
         was_mocked: Whether the call was handled by a mock
         scenario_id: Scenario ID if scenario_metadata was present
+        thread_id: LangGraph thread ID from the run config's ``configurable``, if one was set
+        invocation_id: ``configurable["invocation_id"]`` from the run config, if one was set.
+            A thread can hold several invocations; the caller sets this to tell them apart.
     """
 
     tool_name: str
@@ -57,11 +61,42 @@ class CallRecord:
     duration_ms: float = 0.0
     was_mocked: bool = False
     scenario_id: str | None = None
+    thread_id: str | None = None
+    invocation_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        """
+        Export the record as a JSON-serializable dict, e.g. to store next to eval results.
+
+        ``args`` and ``result`` keep their structure, with values JSON can't represent
+        (such as a ToolMessage or a datetime) converted to strings. ``error`` is
+        ``"<ExceptionType>: <message>"``, or None.
+        """
+        return {
+            "tool_name": self.tool_name,
+            "args": _json_safe(self.args),
+            "result": _json_safe(self.result),
+            "error": None if self.error is None else f"{type(self.error).__name__}: {self.error}",
+            "timestamp": self.timestamp,
+            "duration_ms": self.duration_ms,
+            "was_mocked": self.was_mocked,
+            "scenario_id": self.scenario_id,
+            "thread_id": self.thread_id,
+            "invocation_id": self.invocation_id,
+        }
 
     def __repr__(self) -> str:
         status = "mocked" if self.was_mocked else "real"
         error_str = f", error={self.error}" if self.error else ""
         return f"CallRecord(tool='{self.tool_name}', status={status}, args={list(self.args.keys())}{error_str})"
+
+
+def _json_safe(value: Any) -> Any:
+    """Return value with anything JSON can't represent converted to a string, keeping its structure."""
+    try:
+        return json.loads(json.dumps(value, default=str))
+    except (TypeError, ValueError):  # e.g. dict keys that aren't str, int, float, bool or None
+        return str(value)
 
 
 class CallRecorder:
@@ -110,6 +145,8 @@ class CallRecorder:
         duration_ms: float = 0.0,
         was_mocked: bool = False,
         scenario_id: str | None = None,
+        thread_id: str | None = None,
+        invocation_id: str | None = None,
     ) -> CallRecord:
         """
         Record a tool call.
@@ -124,6 +161,8 @@ class CallRecorder:
             duration_ms: Call duration in milliseconds
             was_mocked: Whether a mock was used
             scenario_id: Scenario ID from scenario_metadata
+            thread_id: LangGraph thread ID from the run config
+            invocation_id: Invocation ID from the run config
 
         Returns:
             The created CallRecord
@@ -136,6 +175,8 @@ class CallRecorder:
             duration_ms=duration_ms,
             was_mocked=was_mocked,
             scenario_id=scenario_id,
+            thread_id=thread_id,
+            invocation_id=invocation_id,
         )
 
         with self._lock:
@@ -163,41 +204,135 @@ class CallRecorder:
         with self._lock:
             return self._calls.copy()
 
-    def get_calls(self, tool_name: str | None = None) -> list[CallRecord]:
+    def get_calls(
+        self,
+        tool_name: str | None = None,
+        *,
+        scenario_id: str | None = None,
+        thread_id: str | None = None,
+        invocation_id: str | None = None,
+    ) -> list[CallRecord]:
         """
-        Get recorded calls, optionally filtered by tool name.
+        Get recorded calls, optionally filtered by tool name, scenario, thread and invocation.
 
-        Uses indexed lookup for O(1) access when filtering by tool name.
+        Uses indexed lookup for O(1) access when filtering by tool name alone.
+        Filters combine, and a call recorded without a scenario, thread or invocation
+        ID never matches a filter on it.
 
         Args:
             tool_name: Optional tool name to filter by
+            scenario_id: Optional scenario ID to filter by
+            thread_id: Optional thread ID to filter by
+            invocation_id: Optional invocation ID to filter by
 
         Returns:
             List of matching CallRecords
         """
         with self._lock:
-            if tool_name is None:
-                return self._calls.copy()
             # O(1) lookup using index instead of O(n) linear search
-            return self._calls_by_tool.get(tool_name, []).copy()
+            calls = self._calls if tool_name is None else self._calls_by_tool.get(tool_name, [])
+            if scenario_id is not None:
+                calls = [c for c in calls if c.scenario_id == scenario_id]
+            if thread_id is not None:
+                calls = [c for c in calls if c.thread_id == thread_id]
+            if invocation_id is not None:
+                calls = [c for c in calls if c.invocation_id == invocation_id]
+            return calls.copy()
 
-    def call_count(self, tool_name: str | None = None) -> int:
+    def call_count(
+        self,
+        tool_name: str | None = None,
+        *,
+        scenario_id: str | None = None,
+        thread_id: str | None = None,
+        invocation_id: str | None = None,
+    ) -> int:
         """
         Get the number of recorded calls.
 
-        Uses indexed lookup for O(1) access when counting by tool name.
+        Takes the same filters as :meth:`get_calls`.
 
         Args:
             tool_name: Optional tool name to filter by
+            scenario_id: Optional scenario ID to filter by
+            thread_id: Optional thread ID to filter by
+            invocation_id: Optional invocation ID to filter by
 
         Returns:
-            Number of calls matching the filter
+            Number of calls matching the filters
         """
-        with self._lock:
-            if tool_name is None:
-                return len(self._calls)
-            # O(1) lookup using index instead of creating a filtered copy
-            return len(self._calls_by_tool.get(tool_name, []))
+        if scenario_id is None and thread_id is None and invocation_id is None:
+            with self._lock:
+                # O(1) without creating a filtered copy
+                if tool_name is None:
+                    return len(self._calls)
+                return len(self._calls_by_tool.get(tool_name, []))
+        return len(self.get_calls(tool_name, scenario_id=scenario_id, thread_id=thread_id, invocation_id=invocation_id))
+
+    def for_scenario(self, scenario_id: str) -> CallRecorder:
+        """
+        Get a recorder holding only the calls recorded for a scenario.
+
+        All query and assertion methods work on the result, so this is the way to
+        assert on one scenario when several share a recorder.
+
+        The result is a snapshot: calls recorded afterwards don't appear in it, so
+        take it after the run.
+
+        Args:
+            scenario_id: Scenario ID to select
+
+        Returns:
+            A new CallRecorder with the matching calls
+        """
+        return self._snapshot(self.get_calls(scenario_id=scenario_id))
+
+    def for_thread(self, thread_id: str) -> CallRecorder:
+        """
+        Get a recorder holding only the calls recorded for a LangGraph thread.
+
+        Like :meth:`for_scenario`, the result is a snapshot to take after the run.
+
+        Args:
+            thread_id: Thread ID to select
+
+        Returns:
+            A new CallRecorder with the matching calls
+        """
+        return self._snapshot(self.get_calls(thread_id=thread_id))
+
+    def for_invocation(self, invocation_id: str) -> CallRecorder:
+        """
+        Get a recorder holding only the calls recorded for one invocation.
+
+        A thread can hold several invocations, so use this rather than
+        :meth:`for_thread` to isolate a single run. The invocation ID is read from
+        ``config["configurable"]["invocation_id"]``, which the caller sets per
+        ``invoke``/``ainvoke``. Like :meth:`for_scenario`, the result is a snapshot.
+
+        Args:
+            invocation_id: Invocation ID to select
+
+        Returns:
+            A new CallRecorder with the matching calls
+        """
+        return self._snapshot(self.get_calls(invocation_id=invocation_id))
+
+    def _snapshot(self, calls: list[CallRecord]) -> CallRecorder:
+        """Create a recorder holding the given records, which are shared rather than copied."""
+        snapshot = CallRecorder()
+        for call in calls:
+            snapshot._calls.append(call)
+            snapshot._calls_by_tool.setdefault(call.tool_name, []).append(call)
+        return snapshot
+
+    def to_dicts(self) -> list[dict[str, Any]]:
+        """
+        Export every recorded call as a JSON-serializable dict, in call order.
+
+        See :meth:`CallRecord.to_dict` for the format.
+        """
+        return [call.to_dict() for call in self.calls]
 
     def was_called(self, tool_name: str, **expected_args: Any) -> bool:
         """
