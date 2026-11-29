@@ -19,10 +19,10 @@ from typing import TYPE_CHECKING, Any, cast
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
-from langchain_core.tools.base import TOOL_MESSAGE_BLOCK_TYPES
 from langgraph.prebuilt.tool_node import (
     AsyncToolCallWrapper,
     ToolCallRequest,
+    msg_content_output,
 )
 from langgraph.types import Command
 
@@ -343,7 +343,8 @@ def _build_tool_response(result: Any, tool_name: str, tool_call_id: str | None, 
     is_pair = isinstance(result, tuple) and len(result) == 2
     if is_pair and getattr(tool, "response_format", None) == "content_and_artifact":
         result, artifact = result
-        content = result if _is_content_blocks(result) else _format_mock_result(result)
+        # ToolNode normalizes a real tool's content this way, but not a wrapper's result
+        content = cast("str | list[Any]", msg_content_output(result))
     else:
         content = _format_mock_result(result)
 
@@ -353,18 +354,6 @@ def _build_tool_response(result: Any, tool_name: str, tool_call_id: str | None, 
         tool_call_id=tool_call_id,
         artifact=artifact,
         status="success",
-    )
-
-
-def _is_content_blocks(content: Any) -> bool:
-    """Whether content is a list a real tool would keep as message content blocks.
-
-    Matches the check langchain_core applies to a tool's output: every item is a string or a
-    dict whose "type" is a tool message block type, such as "text" or "image_url".
-    """
-    return isinstance(content, list) and all(
-        isinstance(block, str) or (isinstance(block, dict) and block.get("type") in TOOL_MESSAGE_BLOCK_TYPES)
-        for block in content
     )
 
 

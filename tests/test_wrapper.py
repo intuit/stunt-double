@@ -5,6 +5,7 @@ Tests the mockable tool wrapper factory and its behavior.
 """
 
 import asyncio
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -694,10 +695,9 @@ class TestMockResponseTypes:
                 {"type": "text", "text": "Two results"},
                 {"type": "image_url", "image_url": {"url": "https://x.test/a.png"}},
             ],
-            ["Two results", {"type": "text", "text": "more"}],
             [],
         ],
-        ids=["text-and-image", "strings-and-blocks", "empty"],
+        ids=["text-and-image", "empty"],
     )
     def test_content_and_artifact_tuple_keeps_content_blocks(self, content):
         tool = MagicMock()
@@ -716,8 +716,39 @@ class TestMockResponseTypes:
 
         assert result.content == '[{"id": 1}, {"type": "unknown"}]'
 
-    def test_content_and_artifact_mock_matches_the_real_tool_through_tool_node(self):
-        """A real graph: the mocked ToolMessage has the same content blocks and artifact as the real tool's."""
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            (["Two results", {"type": "text", "text": "more"}], '["Two results", {"type": "text", "text": "more"}]'),
+            (["Bill"], '["Bill"]'),
+        ],
+        ids=["strings-and-blocks", "strings"],
+    )
+    def test_content_and_artifact_tuple_serializes_a_list_with_strings(self, content, expected):
+        """ToolNode JSON-serializes a real tool's list content unless every item is a block dict."""
+        tool = MagicMock()
+        tool.response_format = "content_and_artifact"
+
+        result = self._run((content, None), tool=tool)
+
+        assert result.content == expected
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            [
+                {"type": "text", "text": "Two results"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/fixture.png"}},
+            ],
+            ["Bill", {"type": "text", "text": "details"}],
+            ["Bill"],
+            [],
+            {"total": 2},
+        ],
+        ids=["blocks", "strings-and-blocks", "strings", "empty", "dict"],
+    )
+    def test_content_and_artifact_mock_matches_the_real_tool_through_tool_node(self, content):
+        """A real graph: the mocked ToolMessage has the same content and artifact as the real tool's."""
         from langchain_core.messages import AIMessage
         from langchain_core.tools import tool
         from langgraph.graph import END, START, MessagesState, StateGraph
@@ -726,14 +757,10 @@ class TestMockResponseTypes:
         from stuntdouble import MockToolsRegistry
         from stuntdouble.wrapper import create_mockable_tool_wrapper
 
-        content = [
-            {"type": "text", "text": "Two results"},
-            {"type": "image_url", "image_url": {"url": "https://example.test/fixture.png"}},
-        ]
         artifact = {"rows": [1, 2]}
 
         @tool(response_format="content_and_artifact")
-        def search(query: str) -> tuple[list, dict]:
+        def search(query: str) -> tuple[Any, dict]:
             """Search."""
             return content, artifact
 
@@ -753,7 +780,6 @@ class TestMockResponseTypes:
         real = call({})
         mocked = call({"scenario_metadata": {"mode": "mock"}})
 
-        assert real.content == content
         assert mocked.content == real.content
         assert mocked.artifact == real.artifact == artifact
         assert mocked.tool_call_id == real.tool_call_id == "call-1"
