@@ -41,6 +41,7 @@ def endpoint():
         "requests": [],
         "mode": "json",
         "session": True,
+        "protocol_version": "2025-06-18",
         "status": 200,
         "delay": 0,
         "catalog": {"tools": [entry(), entry("list_invoices", "/billing")]},
@@ -87,13 +88,29 @@ def endpoint():
             if state["status"] != 200:
                 self.reply(state["status"], b"secret-server-body")
                 return
+            if data["method"] in state.get("denied_methods", ()):
+                self.reply(
+                    403,
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": data.get("id"),
+                            "error": {
+                                "code": -32003,
+                                "message": "Access denied: secret-server-body",
+                                "data": {"reason": "not_permitted"},
+                            },
+                        }
+                    ).encode(),
+                )
+                return
             if "id" not in data:
                 self.reply(202)
                 return
             method = data["method"]
             if method == "initialize":
                 result = {
-                    "protocolVersion": "2025-06-18",
+                    "protocolVersion": state["protocol_version"],
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "fixture", "version": "1"},
                 }
@@ -140,8 +157,9 @@ def endpoint():
 
 @pytest.mark.parametrize("mode", ["json", "sse"])
 @pytest.mark.parametrize("session", [True, False])
-def test_transport_lifecycle_pagination_and_headers(endpoint, mode, session):
-    endpoint.update(mode=mode, session=session)
+@pytest.mark.parametrize("protocol_version", ["2025-06-18", "2025-11-25"])
+def test_transport_lifecycle_pagination_and_headers(endpoint, mode, session, protocol_version):
+    endpoint.update(mode=mode, session=session, protocol_version=protocol_version)
     config = MCPServerConfig(
         name="gateway",
         transport="streamable-http",
@@ -161,7 +179,7 @@ def test_transport_lifecycle_pagination_and_headers(endpoint, mode, session):
         assert headers["authorization"] == "Bearer fixture"
         assert headers["x-test"] == "retained"
         if body and body["method"] == "tools/list":
-            assert headers["mcp-protocol-version"] == "2025-06-18"
+            assert headers["mcp-protocol-version"] == protocol_version
             assert headers.get("mcp-session-id") == ("test-session" if session else None)
     assert any(r[3] and r[3]["method"] == "notifications/initialized" for r in endpoint["requests"])
     assert any(r[0] == "DELETE" for r in endpoint["requests"]) == session
@@ -289,6 +307,56 @@ def test_catalog_missing_upstream_schema_fails_without_partial_registration(endp
         mirror.mirror(registry_url=endpoint["base"])
 
     assert mirror.list_mirrors() == []
+
+
+def test_visible_catalog_can_be_mirrored_without_gateway_invocation_grants(endpoint, caplog):
+    # A registry view_all identity can read the REST catalog while MCP access is denied.
+    endpoint["denied_methods"] = {"initialize", "tools/list", "tools/call"}
+    headers = {"Authorization": "Bearer read-only-secret"}
+    mirror = ToolMirror.for_ci()
+
+    assert mirror.mirror(registry_url=endpoint["base"], headers=headers)["mirrored_count"] == 2
+    mirror.customize("get_customer", {"id": "local-only"})
+    assert mirror.registry.get_mock_function("get_customer")(customer={"id": "C1"}) == {"id": "local-only"}
+    assert [request[0] for request in endpoint["requests"]] == ["GET"]
+
+    client = MCPClient(
+        MCPServerConfig(name="read-only", transport="streamable-http", http_url=endpoint["url"], headers=headers)
+    )
+    with pytest.raises(RuntimeError, match="HTTP 403") as exc:
+        client.connect()
+    assert not client._connected
+    assert client._streamable_client is None
+    assert "read-only-secret" not in str(exc.value) + caplog.text
+    assert "secret-server-body" not in str(exc.value) + caplog.text
+    assert not any(request[3] and request[3]["method"] == "tools/call" for request in endpoint["requests"])
+
+
+def test_discovery_success_does_not_hide_gateway_call_denial(endpoint, caplog):
+    endpoint["denied_methods"] = {"tools/call"}
+    client = MCPClient(
+        MCPServerConfig(
+            name="list-only",
+            transport="streamable-http",
+            http_url=endpoint["url"],
+            headers={"Authorization": "Bearer list-only-secret"},
+            read_timeout=2,
+        )
+    )
+    with client:
+        assert len(client.list_tools()) == 2
+        with pytest.raises(RuntimeError, match="HTTP 403") as exc:
+            client.call_tool("get_customer", {"customer": {"id": "C1"}})
+        with pytest.raises(RuntimeError, match="HTTP 403"):
+            client.call_tool("get_customer", {"customer": {"id": "C1"}})
+    assert client._streamable_client is None
+    assert "list-only-secret" not in str(exc.value) + caplog.text
+    assert "secret-server-body" not in str(exc.value) + caplog.text
+    assert sum(bool(request[3] and request[3]["method"] == "tools/call") for request in endpoint["requests"]) == 1
+    # An explicit reconnect starts a new session without retaining the old failure.
+    endpoint["denied_methods"] = set()
+    with client:
+        assert client.call_tool("get_customer", {})["content"][0]["text"] == "real response"
 
 
 def test_catalog_preserves_explicit_no_argument_tool_schema(endpoint):

@@ -36,6 +36,8 @@ class StreamableHTTPClient:
         self._stack: ExitStack | None = None
         self._portal: Any = None
         self._session: Any = None
+        self._connection_failure: BaseException | None = None
+        self._connection_failed: Any = None
 
     @asynccontextmanager
     async def _connection(self):
@@ -44,12 +46,23 @@ class StreamableHTTPClient:
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
 
-        async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=False) as http:
-            async with streamable_http_client(self.url, http_client=http) as (read, write, _):
-                async with ClientSession(read, write, read_timeout_seconds=timedelta(seconds=self.timeout)) as session:
-                    with anyio.fail_after(self.timeout):
-                        await session.initialize()
-                    yield session
+        self._connection_failure = None
+        self._connection_failed = anyio.Event()
+        try:
+            async with httpx.AsyncClient(headers=self.headers, timeout=self.timeout, follow_redirects=False) as http:
+                async with streamable_http_client(self.url, http_client=http) as (read, write, _):
+                    async with ClientSession(
+                        read, write, read_timeout_seconds=timedelta(seconds=self.timeout)
+                    ) as session:
+                        with anyio.fail_after(self.timeout):
+                            await session.initialize()
+                        yield session
+        except BaseException as exc:
+            # The SDK's HTTP tasks belong to this context's owner task. A failure
+            # there does not cancel a request running on another portal task.
+            self._connection_failure = exc
+            self._connection_failed.set()
+            raise
 
     def connect(self) -> None:
         try:
@@ -74,13 +87,26 @@ class StreamableHTTPClient:
     async def _request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         import anyio
 
+        if self._connection_failure is not None:
+            raise self._connection_failure
+
+        async def watch_connection_failure() -> None:
+            await self._connection_failed.wait()
+            if self._connection_failure is not None:
+                raise self._connection_failure
+
         with anyio.fail_after(self.timeout):
-            if method == "tools/list":
-                result = await self._session.list_tools(cursor=params.get("cursor"))
-            elif method == "tools/call":
-                result = await self._session.call_tool(params["name"], arguments=params.get("arguments", {}))
-            else:
-                raise ValueError("Unsupported MCP operation")
+            async with anyio.create_task_group() as tasks:
+                tasks.start_soon(watch_connection_failure)
+                try:
+                    if method == "tools/list":
+                        result = await self._session.list_tools(cursor=params.get("cursor"))
+                    elif method == "tools/call":
+                        result = await self._session.call_tool(params["name"], arguments=params.get("arguments", {}))
+                    else:
+                        raise ValueError("Unsupported MCP operation")
+                finally:
+                    tasks.cancel_scope.cancel()
             return {"result": result.model_dump(mode="json", by_alias=True, exclude_none=True)}
 
     def request(self, method: str, params: dict[str, Any]) -> dict[str, Any]:

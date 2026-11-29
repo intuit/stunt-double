@@ -113,6 +113,14 @@ exposes stored, caller-filtered definitions at `GET /api/tool-catalog`. This is 
 REST discovery path and **does not require Streamable HTTP or live backend servers**.
 The registry itself must be available.
 
+Catalog visibility does not guarantee permission to call the real tools. For
+example, registry 1.39.0 read-only admins with `view_all` can see definitions
+without invocation grants. Use a test identity with the intended server/tool
+grants and without admin or `view_all` permissions when matching an agent's
+inventory, and test gateway refusals separately. Local mocks do not contact the
+gateway or enforce its authorization. See
+[catalog visibility and invocation permissions](mcp-gateway-integration-scope.md#catalog-visibility-and-invocation-permissions).
+
 This integration requires no gateway code changes when that endpoint returns the
 stored input schemas. Gateway versions that return `input_schema: {}` for a stored
 tool lose the schema before SD receives it. SD rejects such entries before
@@ -120,6 +128,11 @@ registering any mocks. Use direct Streamable HTTP discovery while the backend is
 available, or use a registry release that preserves stored schemas. A tool with no
 arguments should still provide an explicit object schema such as
 `{"type": "object", "properties": {}}`.
+
+The registry fixed its stored-schema field mismatch in
+[`55f1423`](https://github.com/agentic-community/mcp-gateway-registry/commit/55f142325ec3fab0e3c62364900cdea9bc034fad),
+included in release 1.39.0. The empty-schema check remains useful for older
+deployments and incomplete records.
 
 ```python
 mirror = ToolMirror.for_langgraph(quality="fast")

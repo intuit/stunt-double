@@ -39,6 +39,9 @@ file records notable unreleased changes and the initial release.
 
 ### Fixed
 
+- **Streamable HTTP request failures**: HTTP errors after initialization now reach
+  the caller promptly with a sanitized status, instead of waiting for a request
+  timeout and reporting the actual error only during session cleanup.
 - Mirrored tool definitions retain descriptions, raw input schemas and source metadata
   through persistence and `to_langchain_tools()`. The latter advertises the original
   JSON Schema instead of reconstructing empty arguments; raw schemas do not add
