@@ -22,10 +22,20 @@ file records notable unreleased changes and the initial release.
   `tool_name_map` mappings resolve multi-server naming collisions. Catalog entries
   with empty input schemas are rejected before registration, with guidance to use
   direct MCP discovery or a registry release that preserves stored schemas.
-
+- **Mocks that raise**: a data-driven case can set `"error"` instead of `"output"`, either a
+  message (raised as the new `MockToolError`) or `{"type", "message"}` naming a supported
+  built-in exception. `MockBuilder.raises()` is the fluent equivalent. The wrapper returns
+  these as `ToolMessage(status="error")` with the plain message (no `Mock error: ` prefix),
+  or re-raises them with `strict_mock_errors=True`. Errors from bugs in mock code keep the
+  prefix. A case with both `output` and `error` is rejected.
 - **Nested placeholder paths**: `{{input.a.b.c}}` and `{{config.a.b.c}}` read nested
   values, with integer segments indexing lists (`{{input.items.0.sku}}`). A missing
   segment falls back to `| default(...)` or the `<a.b.c>` marker, like a missing field.
+- **Reproducible outputs**: `scenario_metadata["stuntdouble"]` accepts a `base_time` to
+  freeze timestamp placeholders and a `seed` for `{{uuid}}` and the `random_*`
+  placeholders. Seeded streams are private per tool and run (`thread_id`, optionally
+  narrowed by `invocation_id`), and `reset_run_state()` replays them. Also adds
+  `{{now_utc}}`, and `base_time=` and `rng=` on `resolve_output`.
 
 ### Fixed
 
@@ -33,6 +43,14 @@ file records notable unreleased changes and the initial release.
   through persistence and `to_langchain_tools()`. The latter advertises the original
   JSON Schema instead of reconstructing empty arguments; raw schemas do not add
   runtime argument validation.
+- **Signature validation of async mock factories**: `register(..., tool=)` and
+  `create_mockable_tool_wrapper(tools=...)` no longer reject a valid async factory or
+  leave its coroutine unawaited. The wrapper checks the mock it resolved instead of
+  calling the factory again, and an async factory registered with `tool=` is checked
+  when `resolve()` is awaited. `validate_mock_callable()` checks an awaited mock directly.
+- **Oversized list indices in placeholders**: a numeric path segment longer than
+  Python's integer-string conversion limit now falls back to `| default(...)` or the
+  `<a.b.c>` marker instead of raising `ValueError`.
 - **Multiple placeholders in one string** now interpolate independently, so
   values such as `{{input.a}}-{{input.b}}` resolve correctly instead of being
   treated as one unknown placeholder expression.
