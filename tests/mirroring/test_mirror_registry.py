@@ -8,6 +8,9 @@ persistence to disk, and server-scoped clear.
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+from stuntdouble import MockToolsRegistry
 from stuntdouble.mirroring.mirror_registry import MirroredToolRegistry
 from stuntdouble.mirroring.models import (
     MirrorMetadata,
@@ -182,6 +185,91 @@ class TestMirroredToolRegistryWithLangGraph:
 
         registry.unregister_mirror("get_customer")
         lg_registry.unregister.assert_called_once_with("get_customer")
+
+    def test_unregister_unknown_preserves_manual_mock(self):
+        lg_registry = MockToolsRegistry()
+
+        def manual_mock():
+            return {"source": "manual"}
+
+        lg_registry.register("manual_tool", lambda metadata: manual_mock)
+        registry = MirroredToolRegistry(langgraph_registry=lg_registry)
+
+        assert registry.unregister_mirror("manual_tool") is False
+        resolved = lg_registry.resolve("manual_tool", {})
+        assert resolved is manual_mock
+        assert resolved() == {"source": "manual"}
+
+    def test_unregister_unknown_preserves_another_mirrors_mock(self):
+        lg_registry = MockToolsRegistry()
+        owner = MirroredToolRegistry(langgraph_registry=lg_registry)
+        owner.register_mirrored_tool(_tool_def(), _mock_impl(), _mock_impl().metadata)
+        registry = MirroredToolRegistry(langgraph_registry=lg_registry)
+
+        assert registry.unregister_mirror("get_customer") is False
+        resolved = lg_registry.resolve("get_customer", {})
+        assert resolved is owner.get_mock_function("get_customer")
+        assert resolved() == {"id": "123", "status": "ok"}
+
+    def test_repeated_unregister_preserves_manual_replacement(self):
+        lg_registry = MockToolsRegistry()
+        registry = MirroredToolRegistry(langgraph_registry=lg_registry)
+        registry.register_mirrored_tool(_tool_def(), _mock_impl(), _mock_impl().metadata)
+
+        assert registry.unregister_mirror("get_customer") is True
+        assert lg_registry.resolve("get_customer", {}) is None
+        assert registry.get_mock_function("get_customer") is None
+        assert registry.get_mirror_info("get_customer") is None
+
+        def manual_mock():
+            return {"source": "replacement"}
+
+        lg_registry.register("get_customer", lambda metadata: manual_mock)
+        assert registry.unregister_mirror("get_customer") is False
+        assert lg_registry.resolve("get_customer", {}) is manual_mock
+
+    def test_failed_shared_registration_preserves_manual_mock(self, monkeypatch):
+        lg_registry = MockToolsRegistry()
+
+        def manual_mock():
+            return {"source": "manual"}
+
+        lg_registry.register("get_customer", lambda metadata: manual_mock)
+        registry = MirroredToolRegistry(langgraph_registry=lg_registry)
+
+        def reject_registration(*args, **kwargs):
+            raise RuntimeError("registration rejected")
+
+        monkeypatch.setattr(lg_registry, "register", reject_registration)
+        with pytest.raises(RuntimeError, match="registration rejected"):
+            registry.register_mirrored_tool(_tool_def(), _mock_impl(), _mock_impl().metadata)
+
+        assert registry.unregister_mirror("get_customer") is False
+        assert lg_registry.resolve("get_customer", {}) is manual_mock
+        assert registry.get_mock_function("get_customer") is None
+
+    @pytest.mark.parametrize("use_langgraph", [False, True])
+    def test_unregister_cleans_up_after_metadata_save_failure(self, monkeypatch, use_langgraph):
+        lg_registry = MockToolsRegistry() if use_langgraph else None
+        registry = MirroredToolRegistry(langgraph_registry=lg_registry)
+
+        def fail_save(metadata):
+            raise OSError("metadata save failed")
+
+        monkeypatch.setattr(registry, "_save_metadata", fail_save)
+        with pytest.raises(OSError, match="metadata save failed"):
+            registry.register_mirrored_tool(_tool_def(), _mock_impl(), _mock_impl().metadata)
+
+        assert registry.get_mirror_info("get_customer") is None
+        assert registry.get_mock_function("get_customer") is not None
+        if lg_registry is not None:
+            assert lg_registry.resolve("get_customer", {}) is registry.get_mock_function("get_customer")
+
+        assert registry.unregister_mirror("get_customer") is False
+        assert registry.get_mock_function("get_customer") is None
+        if lg_registry is not None:
+            assert lg_registry.resolve("get_customer", {}) is None
+        assert registry.unregister_mirror("get_customer") is False
 
     def test_clear_clears_langgraph_registry(self):
         lg_registry = MagicMock()

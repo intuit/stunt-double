@@ -161,9 +161,6 @@ class MirroredToolRegistry:
 
             mock_function.__name__ = tool_def.name
 
-            # Store locally so callers (e.g. LangChain adapter) can retrieve it
-            self._mock_functions[tool_def.name] = mock_function
-
             # Register in LangGraph registry if configured (for ToolNode awrap_tool_call)
             if self._langgraph_registry is not None:
 
@@ -180,6 +177,10 @@ class MirroredToolRegistry:
                     mock_fn=_make_factory(mock_function),
                 )
                 logger.debug(f"Registered {tool_def.name} in LangGraph registry")
+
+            # Track ownership only after shared registration succeeds, but before
+            # persistence so a metadata failure can still be rolled back.
+            self._mock_functions[tool_def.name] = mock_function
 
             # Save metadata
             self._save_metadata(metadata)
@@ -272,8 +273,9 @@ class MirroredToolRegistry:
             True if unregistered, False if not found
         """
         if tool_name not in self._metadata_cache:
-            self._mock_functions.pop(tool_name, None)
-            if self._langgraph_registry is not None:
+            # Roll back partial registrations only when this mirror owns them.
+            mock_function = self._mock_functions.pop(tool_name, None)
+            if mock_function is not None and self._langgraph_registry is not None:
                 self._langgraph_registry.unregister(tool_name)
             logger.warning(f"Tool {tool_name} not found in registry")
             return False

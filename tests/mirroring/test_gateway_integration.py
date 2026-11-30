@@ -440,6 +440,36 @@ def test_catalog_generation_failure_rolls_back_new_tools(endpoint, monkeypatch):
     assert mirror.langgraph_registry.list_registered() == []
 
 
+def test_catalog_metadata_failure_rolls_back_owned_mocks(endpoint, monkeypatch):
+    mirror = ToolMirror.for_langgraph(quality="fast")
+
+    def manual_mock():
+        return {"source": "manual"}
+
+    mirror.langgraph_registry.register("manual_tool", lambda metadata: manual_mock)
+    original_save = mirror.registry._save_metadata
+
+    def fail_second_save(metadata):
+        if metadata.tool_name == "list_invoices":
+            raise OSError("metadata save failed")
+        return original_save(metadata)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mirror.registry, "_save_metadata", fail_second_save)
+        with pytest.raises(OSError, match="metadata save failed"):
+            mirror.mirror(registry_url=endpoint["base"])
+
+    assert mirror.list_mirrors() == []
+    assert mirror.registry.list_mock_functions() == {}
+    assert mirror.langgraph_registry.list_registered() == ["manual_tool"]
+    assert mirror.langgraph_registry.resolve("manual_tool", {}) is manual_mock
+
+    result = mirror.mirror(registry_url=endpoint["base"])
+    assert result["mirrored_count"] == 2
+    assert set(mirror.langgraph_registry.list_registered()) == {"manual_tool", "get_customer", "list_invoices"}
+    assert mirror.langgraph_registry.resolve("manual_tool", {}) is manual_mock
+
+
 def test_catalog_persistence_treats_remote_names_as_data(endpoint, tmp_path):
     from stuntdouble.mirroring.mirror_registry import MirroredToolRegistry
 
