@@ -740,15 +740,26 @@ class TestMockResponseTypes:
                 {"type": "text", "text": "Two results"},
                 {"type": "image_url", "image_url": {"url": "https://example.test/fixture.png"}},
             ],
+            (
+                {"type": "text", "text": "Bill BILL-001"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/bill.png"}},
+            ),
+            ("Bill", {"type": "text", "text": "details"}),
             ["Bill", {"type": "text", "text": "details"}],
             ["Bill"],
             [],
             {"total": 2},
         ],
-        ids=["blocks", "strings-and-blocks", "strings", "empty", "dict"],
+        ids=["blocks", "tuple-of-blocks", "tuple-with-strings", "strings-and-blocks", "strings", "empty", "dict"],
     )
-    def test_content_and_artifact_mock_matches_the_real_tool_through_tool_node(self, content):
-        """A real graph: the mocked ToolMessage has the same content and artifact as the real tool's."""
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync-tool", "async-tool"])
+    def test_content_and_artifact_mock_matches_the_real_tool_through_tool_node(self, content, is_async):
+        """A real graph: the mocked ToolMessage has the same content and artifact as the real tool's.
+
+        How a tuple of content blocks comes out depends on the langchain-core version (a list on
+        newer ones, a JSON string on older ones), so this compares against the real tool rather
+        than a fixed value.
+        """
         from langchain_core.messages import AIMessage
         from langchain_core.tools import tool
         from langgraph.graph import END, START, MessagesState, StateGraph
@@ -759,10 +770,19 @@ class TestMockResponseTypes:
 
         artifact = {"rows": [1, 2]}
 
-        @tool(response_format="content_and_artifact")
-        def search(query: str) -> tuple[Any, dict]:
-            """Search."""
-            return content, artifact
+        if is_async:
+
+            @tool(response_format="content_and_artifact")
+            async def search(query: str) -> tuple[Any, dict]:
+                """Search."""
+                return content, artifact
+
+        else:
+
+            @tool(response_format="content_and_artifact")
+            def search(query: str) -> tuple[Any, dict]:
+                """Search."""
+                return content, artifact
 
         registry = MockToolsRegistry()
         registry.register("search", mock_fn=lambda md: lambda **kw: (content, artifact))

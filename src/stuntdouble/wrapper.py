@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
+from langchain_core.tools.base import _format_output
 from langgraph.prebuilt.tool_node import (
     AsyncToolCallWrapper,
     ToolCallRequest,
@@ -343,7 +344,13 @@ def _build_tool_response(result: Any, tool_name: str, tool_call_id: str | None, 
     is_pair = isinstance(result, tuple) and len(result) == 2
     if is_pair and getattr(tool, "response_format", None) == "content_and_artifact":
         result, artifact = result
-        # ToolNode normalizes a real tool's content this way, but not a wrapper's result
+        # A real tool's content goes through LangChain's output formatting and then ToolNode's
+        # normalization; ToolNode does neither for a wrapper's result. The formatting differs by
+        # langchain-core version (newer ones turn a tuple of content blocks into a list), so use
+        # the installed one rather than a copy of it.
+        formatted = _format_output(result, artifact, tool_call_id or "", tool_name, "success")
+        if isinstance(formatted, ToolMessage):
+            result = formatted.content
         content = cast("str | list[Any]", msg_content_output(result))
     else:
         content = _format_mock_result(result)
