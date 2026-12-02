@@ -13,6 +13,15 @@ file records notable unreleased changes and the initial release.
 
 ### Added
 
+- **Streamable HTTP mirroring**: select `transport="streamable-http"` with an exact
+  MCP endpoint URL and authentication headers. The optional MCP SDK handles JSON/SSE
+  responses and sessions; discovery follows pagination. Existing transports retain
+  their defaults.
+- **Registry catalog discovery**: `ToolMirror.mirror(registry_url=...)` imports stored,
+  caller-filtered tool definitions without contacting backend servers. Explicit
+  `tool_name_map` mappings resolve multi-server naming collisions. Catalog entries
+  with empty input schemas are rejected before registration, with guidance to use
+  direct MCP discovery or a registry release that preserves stored schemas.
 - **Mocks that raise**: a data-driven case can set `"error"` instead of `"output"`, either a
   message (raised as the new `MockToolError`) or `{"type", "message"}` naming a supported
   built-in exception. `MockBuilder.raises()` is the fluent equivalent. The wrapper returns
@@ -37,6 +46,19 @@ file records notable unreleased changes and the initial release.
 
 ### Fixed
 
+- **Failed Streamable HTTP imports** roll back the batch's registrations in both
+  the local and LangGraph registries, allowing a clean retry without removing
+  unrelated mocks. Catalog imports use the same rollback path.
+- **Legacy mirror persistence paths** are retained when loading metadata, so
+  updates, unregister, and server-scoped clear operate on the original files.
+  Removed tools no longer reappear after reloading names containing spaces or `%`.
+- **Streamable HTTP request failures**: HTTP errors after initialization now reach
+  the caller promptly with a sanitized status, instead of waiting for a request
+  timeout and reporting the actual error only during session cleanup.
+- Mirrored tool definitions retain descriptions, raw input schemas and source metadata
+  through persistence and `to_langchain_tools()`. The latter advertises the original
+  JSON Schema instead of reconstructing empty arguments; raw schemas do not add
+  runtime argument validation.
 - **Signature validation of async mock factories**: `register(..., tool=)` and
   `create_mockable_tool_wrapper(tools=...)` no longer reject a valid async factory or
   leave its coroutine unawaited. The wrapper checks the mock it resolved instead of
