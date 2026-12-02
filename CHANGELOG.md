@@ -7,9 +7,31 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 Per-release notes for tagged versions are auto-generated and published on the
 [GitHub Releases page](https://github.com/intuit/StuntDouble/releases). This
-file records notable unreleased changes and the initial release.
+file records notable unreleased changes and release summaries.
 
 ## [Unreleased]
+
+## [2.2.0]
+
+This release brings together the changes since 2.1.2: remote MCP discovery and
+local agent mocks, native LangGraph tool responses, configured mock errors,
+reproducible outputs, and fixes to factories, matching, and placeholders.
+
+### Upgrade guidance
+
+- Python 3.12 or later remains required; Python 3.14 is now covered by CI.
+- Install `stuntdouble[mcp]` for MCP mirroring, including the new Streamable HTTP
+  transport and registry catalog importer. Existing stdio and HTTP+SSE defaults
+  are unchanged; select `transport="streamable-http"` explicitly for that protocol.
+- Broken mock factories now raise `MockFactoryError` instead of being treated as
+  missing mocks. The wrapper reports an error ToolMessage, or re-raises in strict
+  mode; lenient mode no longer falls through to the real backend for these errors.
+- Nested input patterns now use partial matching and interpret operators at every
+  depth. Review scenarios that previously relied on literal nested-dictionary
+  equality or swallowed factory exceptions.
+- Catalog visibility and local mock execution do not establish permission to call
+  real gateway tools. Test gateway authorization separately; see the
+  [integration scope guide](docs/guides/mcp-gateway-integration-scope.md).
 
 ### Added
 
@@ -46,6 +68,10 @@ file records notable unreleased changes and the initial release.
 
 ### Fixed
 
+- **Version reporting**: `stuntdouble.__version__` and the documentation version
+  are derived from installed package metadata instead of stale hardcoded values.
+- **Structured LLM responses**: MCP mock generation joins text content blocks
+  before parsing JSON, supporting LangChain responses with structured content.
 - **Failed Streamable HTTP imports** roll back the batch's registrations in both
   the local and LangGraph registries, allowing a clean retry without removing
   unrelated mocks. Catalog imports use the same rollback path.
