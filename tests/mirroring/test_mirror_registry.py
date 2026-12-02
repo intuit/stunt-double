@@ -5,6 +5,7 @@ Covers lifecycle management, mock function storage, LangGraph integration,
 persistence to disk, and server-scoped clear.
 """
 
+import json
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -312,6 +313,80 @@ class TestMirroredToolRegistryPersistence:
 
         registry.unregister_mirror("get_customer")
         assert not metadata_file.exists()
+
+    @pytest.mark.parametrize(
+        ("server_name", "tool_name"),
+        [("CRM Server", "get_customer"), ("CRM%20Server", "get customer"), ("crm", "get%customer")],
+    )
+    @pytest.mark.parametrize("operation", ["unregister", "clear"])
+    @pytest.mark.parametrize("update_before_removal", [False, True])
+    def test_legacy_metadata_stays_removed_after_reload(
+        self, tmp_path, server_name, tool_name, operation, update_before_removal
+    ):
+        # Before URL encoding, persisted paths used the literal server/tool names.
+        metadata = _mock_impl(tool_name).metadata
+        metadata.server_name = server_name
+        legacy_file = tmp_path / server_name / f"{tool_name}.json"
+        legacy_file.parent.mkdir()
+        legacy_file.write_text(json.dumps(metadata.to_dict()))
+
+        registry = MirroredToolRegistry(storage_dir=tmp_path)
+        unrelated = _mock_impl("keep_tool")
+        registry.register_mirrored_tool(_tool_def("keep_tool"), unrelated, unrelated.metadata)
+        assert registry.get_mirror_info(tool_name).server_name == server_name
+        if update_before_removal:
+            registry.update_mirror_timestamp(tool_name)
+            # Updating a loaded legacy record must not leave a second stale copy.
+            assert len(list(tmp_path.rglob("*.json"))) == 2
+
+        if operation == "unregister":
+            assert registry.unregister_mirror(tool_name) is True
+        else:
+            assert registry.clear(server_name) == 1
+
+        assert not legacy_file.exists()
+        assert registry.get_mirror_info(tool_name) is None
+        restored = MirroredToolRegistry(storage_dir=tmp_path)
+        assert restored.get_mirror_info(tool_name) is None
+        assert restored.get_mirror_info("keep_tool") is not None
+
+    def test_clear_legacy_server_preserves_other_server_in_same_directory(self, tmp_path):
+        directory = tmp_path / "CRM%20Server"
+        directory.mkdir()
+        # A literal legacy name and an encoded name can use the same directory.
+        for server_name, tool_name in [("CRM%20Server", "legacy_tool"), ("CRM Server", "encoded_tool")]:
+            metadata = _mock_impl(tool_name).metadata
+            metadata.server_name = server_name
+            (directory / f"{tool_name}.json").write_text(json.dumps(metadata.to_dict()))
+
+        registry = MirroredToolRegistry(storage_dir=tmp_path)
+        assert registry.clear("CRM%20Server") == 1
+        restored = MirroredToolRegistry(storage_dir=tmp_path)
+        assert restored.get_mirror_info("legacy_tool") is None
+        assert restored.get_mirror_info("encoded_tool").server_name == "CRM Server"
+
+        assert restored.clear("CRM Server") == 1
+        assert not directory.exists()
+
+    @pytest.mark.parametrize("operation", ["unregister", "clear"])
+    def test_failed_file_removal_can_be_retried(self, tmp_path, monkeypatch, operation):
+        registry = MirroredToolRegistry(storage_dir=tmp_path, langgraph_registry=MockToolsRegistry())
+        implementation = _mock_impl()
+        registry.register_mirrored_tool(_tool_def(), implementation, implementation.metadata)
+        original = registry.get_mock_function("get_customer")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", MagicMock(side_effect=PermissionError("cannot remove metadata")))
+            if operation == "unregister":
+                assert registry.unregister_mirror("get_customer") is False
+            else:
+                assert registry.clear("test-server") == 0
+
+        assert registry.get_mirror_info("get_customer") is not None
+        assert registry.get_mock_function("get_customer") is original
+        assert registry.langgraph_registry.resolve("get_customer", {}) is original
+        assert registry.unregister_mirror("get_customer") is True
+        assert MirroredToolRegistry(storage_dir=tmp_path).get_mirror_info("get_customer") is None
 
     def test_clear_removes_directory(self, tmp_path: Path):
         registry = MirroredToolRegistry(storage_dir=tmp_path / "mirrors")

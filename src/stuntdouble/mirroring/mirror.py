@@ -318,18 +318,16 @@ class ToolMirror:
                 raise ValueError(f"None of the requested tools found: {tools}\nAvailable tools: {available_names}")
 
         if transport == "streamable-http":
-            self._check_names(tool_definitions)
-
-        # Mirror each tool
-        mirrored = []
-        for tool_def in tool_definitions:
-            try:
-                self._mirror_tool(tool_def, server_config)
-                mirrored.append(tool_def.name)
-            except Exception as e:
-                if transport == "streamable-http":
-                    raise
-                logger.error(f"Failed to mirror {tool_def.name}: {e}")
+            mirrored = self._mirror_tools_atomically(tool_definitions, server_config)
+        else:
+            # Preserve best-effort imports for the existing stdio and SSE transports.
+            mirrored = []
+            for tool_def in tool_definitions:
+                try:
+                    self._mirror_tool(tool_def, server_config)
+                    mirrored.append(tool_def.name)
+                except Exception as e:
+                    logger.error(f"Failed to mirror {tool_def.name}: {e}")
 
         result = {
             "mirrored_count": len(mirrored),
@@ -779,6 +777,21 @@ class ToolMirror:
         if len(names) != len(set(names)) or existing.intersection(names):
             raise ValueError("Duplicate or already registered tool name; use explicit unique names or unregister first")
 
+    def _mirror_tools_atomically(self, definitions: list[ToolDefinition], server_config: Any) -> list[str]:
+        """Register an import as a batch, including cleanup of a partially registered tool."""
+        self._check_names(definitions)
+        attempted = []
+        try:
+            for definition in definitions:
+                attempted.append(definition.name)
+                self._mirror_tool(definition, server_config)
+        except Exception:
+            # Names were preflighted, and unregister only removes mocks we own.
+            for tool_name in reversed(attempted):
+                self.registry.unregister_mirror(tool_name)
+            raise
+        return attempted
+
     def _mirror_catalog(
         self,
         registry_url: str,
@@ -803,17 +816,7 @@ class ToolMirror:
             if missing:
                 raise ValueError(f"Requested tools are absent from catalog: {sorted(missing)}")
             definitions = [t for t in definitions if t.name in tools]
-        self._check_names(definitions)
-        registered = []
-        try:
-            for definition in definitions:
-                self._mirror_tool(definition, None)
-                registered.append(definition.name)
-        except Exception:
-            # All names were preflighted, so rollback cannot remove pre-existing tools.
-            for definition in definitions:
-                self.registry.unregister_mirror(definition.name)
-            raise
+        registered = self._mirror_tools_atomically(definitions, None)
         self._catalog_context = context
         return {
             "mirrored_count": len(registered),

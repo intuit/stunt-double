@@ -39,6 +39,12 @@ file records notable unreleased changes and the initial release.
 
 ### Fixed
 
+- **Failed Streamable HTTP imports** roll back the batch's registrations in both
+  the local and LangGraph registries, allowing a clean retry without removing
+  unrelated mocks. Catalog imports use the same rollback path.
+- **Legacy mirror persistence paths** are retained when loading metadata, so
+  updates, unregister, and server-scoped clear operate on the original files.
+  Removed tools no longer reappear after reloading names containing spaces or `%`.
 - **Streamable HTTP request failures**: HTTP errors after initialization now reach
   the caller promptly with a sanitized status, instead of waiting for a request
   timeout and reporting the actual error only during session cleanup.

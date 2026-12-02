@@ -93,6 +93,9 @@ class MirroredToolRegistry:
         # In-memory cache of metadata and mock functions
         self._metadata_cache: dict[str, MirrorMetadata] = {}
         self._mock_functions: dict[str, Callable[..., Any]] = {}
+        # Loaded records may predate URL-encoded paths. Keep their actual paths
+        # for updates/removal instead of creating a second, stale copy on disk.
+        self._metadata_paths: dict[tuple[str, str], Path] = {}
 
         # Load existing metadata (only if persistence is enabled)
         self._load_metadata()
@@ -281,8 +284,7 @@ class MirroredToolRegistry:
             return False
 
         try:
-            metadata = self._metadata_cache.pop(tool_name)
-            self._mock_functions.pop(tool_name, None)
+            metadata = self._metadata_cache[tool_name]
 
             # Remove metadata file (only if persistence is enabled)
             metadata_file = self._get_metadata_file(metadata.server_name, tool_name)
@@ -293,6 +295,9 @@ class MirroredToolRegistry:
             if self._langgraph_registry is not None:
                 self._langgraph_registry.unregister(tool_name)
 
+            self._metadata_cache.pop(tool_name)
+            self._mock_functions.pop(tool_name, None)
+            self._metadata_paths.pop((metadata.server_name, tool_name), None)
             logger.info(f"Unregistered mirror: {tool_name}")
             return True
 
@@ -341,6 +346,7 @@ class MirroredToolRegistry:
 
                     metadata = MirrorMetadata.from_dict(data)
                     self._metadata_cache[metadata.tool_name] = metadata
+                    self._metadata_paths[(metadata.server_name, metadata.tool_name)] = metadata_file
 
                 except Exception as e:
                     logger.warning(f"Failed to load metadata from {metadata_file}: {e}")
@@ -351,6 +357,9 @@ class MirroredToolRegistry:
         """Get path to metadata file for a tool (None if storage_dir is None)."""
         if self.storage_dir is None:
             return None
+        loaded_path = self._metadata_paths.get((server_name, tool_name))
+        if loaded_path is not None:
+            return loaded_path
         # Catalog names come from remote data, not filesystem paths.
         directory = quote(server_name, safe="")
         if directory in ("", ".", ".."):
@@ -379,28 +388,29 @@ class MirroredToolRegistry:
 
         if server_name:
             tools_to_clear = [name for name, meta in self._metadata_cache.items() if meta.server_name == server_name]
-
+            server_dirs = set()
+            count = 0
             for tool_name in tools_to_clear:
-                self._metadata_cache.pop(tool_name, None)
-                self._mock_functions.pop(tool_name, None)
-                if self._langgraph_registry is not None:
-                    self._langgraph_registry.unregister(tool_name)
+                metadata_file = self._get_metadata_file(server_name, tool_name)
+                if metadata_file is not None:
+                    server_dirs.add(metadata_file.parent)
+                if self.unregister_mirror(tool_name):
+                    count += 1
 
-            # Remove server directory from disk (only if persistence is enabled)
-            if self.storage_dir is not None:
-                metadata_file = self._get_metadata_file(server_name, "_")
-                assert metadata_file is not None
-                server_dir = metadata_file.parent
-                if server_dir.exists():
-                    shutil.rmtree(server_dir)
+            # Legacy and encoded records can share a directory; delete only this
+            # server's records and remove directories once they are empty.
+            for server_dir in server_dirs:
+                if server_dir.exists() and not any(server_dir.iterdir()):
+                    server_dir.rmdir()
 
-            logger.info(f"Cleared {len(tools_to_clear)} mirrored tools from {server_name}")
-            return len(tools_to_clear)
+            logger.info(f"Cleared {count} mirrored tools from {server_name}")
+            return count
 
         else:
             count = len(self._metadata_cache)
             self._metadata_cache.clear()
             self._mock_functions.clear()
+            self._metadata_paths.clear()
 
             if self._langgraph_registry is not None:
                 self._langgraph_registry.clear()

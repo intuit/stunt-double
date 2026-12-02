@@ -423,25 +423,51 @@ def test_cross_origin_redirect_is_not_followed(endpoint):
     assert len(endpoint["requests"]) == 1
 
 
-def test_catalog_generation_failure_rolls_back_new_tools(endpoint, monkeypatch):
-    mirror = ToolMirror.for_langgraph(quality="fast")
-    original = mirror._mirror_tool
+@pytest.mark.parametrize("source", ["http", "catalog"])
+@pytest.mark.parametrize("use_langgraph", [False, True])
+def test_generation_failure_rolls_back_new_tools_and_allows_retry(endpoint, monkeypatch, source, use_langgraph):
+    mirror = ToolMirror.for_langgraph(quality="fast") if use_langgraph else ToolMirror.for_ci()
+    mirror.customize("existing_tool", {"source": "existing"})
+    existing_mock = mirror.registry.get_mock_function("existing_tool")
+    original = mirror.generator.generate_mock
+    options = (
+        {"http_url": endpoint["url"], "transport": "streamable-http"}
+        if source == "http"
+        else {"registry_url": endpoint["base"]}
+    )
 
-    def fail_second(definition, config):
+    def fail_second(definition, *args, **kwargs):
         if definition.name == "list_invoices":
             raise RuntimeError("generation failed")
-        return original(definition, config)
+        return original(definition, *args, **kwargs)
 
-    monkeypatch.setattr(mirror, "_mirror_tool", fail_second)
-    with pytest.raises(RuntimeError, match="generation failed"):
-        mirror.mirror(registry_url=endpoint["base"])
+    with monkeypatch.context() as patch:
+        patch.setattr(mirror.generator, "generate_mock", fail_second)
+        with pytest.raises(RuntimeError, match="generation failed"):
+            mirror.mirror(**options)
     assert mirror.list_mirrors() == []
-    assert mirror.registry.list_mock_functions() == {}
-    assert mirror.langgraph_registry.list_registered() == []
+    assert mirror.registry.list_mock_functions() == {"existing_tool": existing_mock}
+    if use_langgraph:
+        assert mirror.langgraph_registry.list_registered() == ["existing_tool"]
+        assert mirror.langgraph_registry.resolve("existing_tool", {}) is existing_mock
+
+    result = mirror.mirror(**options)
+    assert result["tools"] == ["get_customer", "list_invoices"]
+    assert set(mirror.registry.list_mock_functions()) == {"existing_tool", "get_customer", "list_invoices"}
+    assert mirror.registry.get_mock_function("existing_tool") is existing_mock
+    if use_langgraph:
+        assert set(mirror.langgraph_registry.list_registered()) == {"existing_tool", "get_customer", "list_invoices"}
+        assert mirror.langgraph_registry.resolve("existing_tool", {}) is existing_mock
 
 
-def test_catalog_metadata_failure_rolls_back_owned_mocks(endpoint, monkeypatch):
+@pytest.mark.parametrize("source", ["http", "catalog"])
+def test_metadata_failure_rolls_back_owned_mocks(endpoint, monkeypatch, source):
     mirror = ToolMirror.for_langgraph(quality="fast")
+    options = (
+        {"http_url": endpoint["url"], "transport": "streamable-http"}
+        if source == "http"
+        else {"registry_url": endpoint["base"]}
+    )
 
     def manual_mock():
         return {"source": "manual"}
@@ -457,14 +483,14 @@ def test_catalog_metadata_failure_rolls_back_owned_mocks(endpoint, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(mirror.registry, "_save_metadata", fail_second_save)
         with pytest.raises(OSError, match="metadata save failed"):
-            mirror.mirror(registry_url=endpoint["base"])
+            mirror.mirror(**options)
 
     assert mirror.list_mirrors() == []
     assert mirror.registry.list_mock_functions() == {}
     assert mirror.langgraph_registry.list_registered() == ["manual_tool"]
     assert mirror.langgraph_registry.resolve("manual_tool", {}) is manual_mock
 
-    result = mirror.mirror(registry_url=endpoint["base"])
+    result = mirror.mirror(**options)
     assert result["mirrored_count"] == 2
     assert set(mirror.langgraph_registry.list_registered()) == {"manual_tool", "get_customer", "list_invoices"}
     assert mirror.langgraph_registry.resolve("manual_tool", {}) is manual_mock
