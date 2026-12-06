@@ -93,14 +93,19 @@ jobs:
           import sys
 
           with open(sys.argv[1], encoding="utf-8") as response:
-              uploaded = {asset["name"] for asset in json.load(response)["assets"] if asset["state"] == "uploaded"}
-          needs_sdist = os.environ["SDIST"] not in uploaded
-          needs_wheel = os.environ["WHEEL"] not in uploaded
+              assets = json.load(response)["assets"]
+          sdist, wheel = os.environ["SDIST"], os.environ["WHEEL"]
+          uploaded = {asset["name"] for asset in assets if asset["state"] == "uploaded"}
+          missing = {sdist, wheel} - uploaded
+          starter_ids = [
+              str(asset["id"]) for asset in assets if asset["state"] == "starter" and asset["name"] in missing
+          ]
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               print("exists=true", file=output)
-              print(f"needs_sdist={str(needs_sdist).lower()}", file=output)
-              print(f"needs_wheel={str(needs_wheel).lower()}", file=output)
-              print(f"needs_assets={str(needs_sdist or needs_wheel).lower()}", file=output)
+              print(f"needs_sdist={str(sdist in missing).lower()}", file=output)
+              print(f"needs_wheel={str(wheel in missing).lower()}", file=output)
+              print(f"needs_assets={str(bool(missing)).lower()}", file=output)
+              print(f"starter_asset_ids={' '.join(starter_ids)}", file=output)
           PY
 
       - name: Ensure release tag exists
@@ -185,6 +190,7 @@ jobs:
           WHEEL: ${{ steps.version.outputs.wheel }}
           NEEDS_SDIST: ${{ steps.github_release.outputs.needs_sdist }}
           NEEDS_WHEEL: ${{ steps.github_release.outputs.needs_wheel }}
+          STARTER_ASSET_IDS: ${{ steps.github_release.outputs.starter_asset_ids }}
         run: |
           files=()
           if [[ "$NEEDS_SDIST" == 'true' ]]; then
@@ -193,4 +199,12 @@ jobs:
           if [[ "$NEEDS_WHEEL" == 'true' ]]; then
             files+=("dist/$WHEEL")
           fi
+
+          # A failed upload can leave a starter asset that blocks the same filename.
+          read -r -a starter_ids <<< "$STARTER_ASSET_IDS"
+          for asset_id in "${starter_ids[@]}"; do
+            curl --fail --silent --show-error --max-time 20 --request DELETE \
+              --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+          done
           gh release upload --repo "$GITHUB_REPOSITORY" "$TAG" "${files[@]}"
