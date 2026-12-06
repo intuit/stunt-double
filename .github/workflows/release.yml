@@ -5,10 +5,16 @@ on:
     types: [ closed ]
     branches: [ main ]
 
+# Queue merges before checkout so each run sees what the preceding run published.
+concurrency:
+  group: stuntdouble-release
+  cancel-in-progress: false
+  queue: max
+
 permissions:
   contents: write
   id-token: write  # required for OIDC trusted publishing
-  
+
 jobs:
   release:
     name: Tag & Publish
@@ -21,55 +27,184 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
-
-      - name: Install deps
-        run: uv sync --group dev --frozen
-
       - name: Read version from pyproject.toml
         id: version
         run: |
           VERSION=$(python -c "import tomllib; f=open('pyproject.toml','rb'); d=tomllib.load(f); print(d['project']['version'])")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "sdist=stuntdouble-$VERSION.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "wheel=stuntdouble-$VERSION-py3-none-any.whl" >> "$GITHUB_OUTPUT"
 
-      - name: bot login
+      - name: Check release files on PyPI
+        id: pypi
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          python3 - <<'PY'
+          import json
+          import os
+          from urllib.error import HTTPError
+          from urllib.parse import quote
+          from urllib.request import urlopen
 
-      - name: Check if tag exists
-        id: check_tag
+          version = quote(os.environ["VERSION"], safe="")
+          try:
+              with urlopen(f"https://pypi.org/pypi/stuntdouble/{version}/json", timeout=20) as response:
+                  published_types = {file["packagetype"] for file in json.load(response)["urls"]}
+          except HTTPError as error:
+              if error.code != 404:
+                  raise
+              published_types = set()
+
+          needs_sdist = "sdist" not in published_types
+          needs_wheel = "bdist_wheel" not in published_types
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"needs_sdist={str(needs_sdist).lower()}", file=output)
+              print(f"needs_wheel={str(needs_wheel).lower()}", file=output)
+              print(f"needs_publish={str(needs_sdist or needs_wheel).lower()}", file=output)
+          PY
+
+      - name: Check GitHub Release assets
+        id: github_release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          SDIST: ${{ steps.version.outputs.sdist }}
+          WHEEL: ${{ steps.version.outputs.wheel }}
         run: |
-          if git rev-parse "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
+          response=$(mktemp)
+          trap 'rm -f -- "$response"' EXIT
+          status=$(curl --silent --show-error --max-time 20 --output "$response" --write-out '%{http_code}' \
+            --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
+          if [[ "$status" == '404' ]]; then
+            printf '%s\n' 'exists=false' 'needs_assets=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$status" != '200' ]]; then
+            echo "GitHub Release lookup failed with HTTP $status" >&2
+            exit 1
           fi
 
-      - name: Create and push tag
-        if: steps.check_tag.outputs.exists == 'false'
-        run: |
-          git tag "${{ steps.version.outputs.tag }}" -m "Release ${{ steps.version.outputs.tag }}"
-          git push origin "${{ steps.version.outputs.tag }}"
+          python3 - "$response" <<'PY'
+          import json
+          import os
+          import sys
 
-      - name: Build package
-        if: steps.check_tag.outputs.exists == 'false'
-        run: uv build
+          with open(sys.argv[1], encoding="utf-8") as response:
+              assets = json.load(response)["assets"]
+          sdist, wheel = os.environ["SDIST"], os.environ["WHEEL"]
+          uploaded = {asset["name"] for asset in assets if asset["state"] == "uploaded"}
+          missing = {sdist, wheel} - uploaded
+          starter_ids = [
+              str(asset["id"]) for asset in assets if asset["state"] == "starter" and asset["name"] in missing
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("exists=true", file=output)
+              print(f"needs_sdist={str(sdist in missing).lower()}", file=output)
+              print(f"needs_wheel={str(wheel in missing).lower()}", file=output)
+              print(f"needs_assets={str(bool(missing)).lower()}", file=output)
+              print(f"starter_asset_ids={' '.join(starter_ids)}", file=output)
+          PY
+
+      - name: Ensure release tag exists
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          if ! git show-ref --verify --quiet "refs/tags/$TAG"; then
+            git -c user.name='github-actions[bot]' -c user.email='github-actions[bot]@users.noreply.github.com' \
+              tag "$TAG" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          fi
+
+      - uses: astral-sh/setup-uv@v7
+        if: steps.pypi.outputs.needs_publish == 'true' || steps.github_release.outputs.needs_assets == 'true'
+        with:
+          enable-cache: true
+
+      - name: Build package from release tag
+        if: steps.pypi.outputs.needs_publish == 'true' || steps.github_release.outputs.needs_assets == 'true'
+        shell: bash
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          SDIST: ${{ steps.version.outputs.sdist }}
+          WHEEL: ${{ steps.version.outputs.wheel }}
+        run: |
+          source_dir=$(mktemp -d)
+          trap 'rm -rf -- "$source_dir"' EXIT
+          git archive "refs/tags/$TAG" | tar -x -C "$source_dir"
+          python3 - "$source_dir/pyproject.toml" <<'PY'
+          import os
+          import sys
+          import tomllib
+
+          with open(sys.argv[1], "rb") as source:
+              project = tomllib.load(source)["project"]
+          if project["name"] != "stuntdouble" or project["version"] != os.environ["VERSION"]:
+              raise SystemExit("Release tag does not contain the expected package name and version")
+          PY
+          uv build "$source_dir" --out-dir "$GITHUB_WORKSPACE/dist"
+          test -f "dist/$SDIST"
+          test -f "dist/$WHEEL"
+
+      - name: Stage files missing from PyPI
+        if: steps.pypi.outputs.needs_publish == 'true'
+        env:
+          NEEDS_SDIST: ${{ steps.pypi.outputs.needs_sdist }}
+          NEEDS_WHEEL: ${{ steps.pypi.outputs.needs_wheel }}
+        run: |
+          mkdir dist-pypi
+          if [[ "$NEEDS_SDIST" == 'true' ]]; then
+            cp dist/*.tar.gz dist-pypi/
+          fi
+          if [[ "$NEEDS_WHEEL" == 'true' ]]; then
+            cp dist/*.whl dist-pypi/
+          fi
 
       - name: Publish to PyPI
-        if: steps.check_tag.outputs.exists == 'false'
+        if: steps.pypi.outputs.needs_publish == 'true'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist/
+          packages-dir: dist-pypi/
 
       - name: Create GitHub Release
-        if: steps.check_tag.outputs.exists == 'false'
+        if: steps.github_release.outputs.exists == 'false'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: ${{ steps.version.outputs.tag }}
           generate_release_notes: true
-          files: dist/*
+          fail_on_unmatched_files: true
+          files: |
+            dist/${{ steps.version.outputs.sdist }}
+            dist/${{ steps.version.outputs.wheel }}
+
+      - name: Upload missing GitHub Release assets
+        if: steps.github_release.outputs.exists == 'true' && steps.github_release.outputs.needs_assets == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          SDIST: ${{ steps.version.outputs.sdist }}
+          WHEEL: ${{ steps.version.outputs.wheel }}
+          NEEDS_SDIST: ${{ steps.github_release.outputs.needs_sdist }}
+          NEEDS_WHEEL: ${{ steps.github_release.outputs.needs_wheel }}
+          STARTER_ASSET_IDS: ${{ steps.github_release.outputs.starter_asset_ids }}
+        run: |
+          files=()
+          if [[ "$NEEDS_SDIST" == 'true' ]]; then
+            files+=("dist/$SDIST")
+          fi
+          if [[ "$NEEDS_WHEEL" == 'true' ]]; then
+            files+=("dist/$WHEEL")
+          fi
+
+          # A failed upload can leave a starter asset that blocks the same filename.
+          read -r -a starter_ids <<< "$STARTER_ASSET_IDS"
+          for asset_id in "${starter_ids[@]}"; do
+            curl --fail --silent --show-error --max-time 20 --request DELETE \
+              --header 'Accept: application/vnd.github+json' --header "Authorization: Bearer $GH_TOKEN" \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$asset_id"
+          done
+          gh release upload --repo "$GITHUB_REPOSITORY" "$TAG" "${files[@]}"
