@@ -1,8 +1,12 @@
 """End-to-end integration tests — full StuntDouble pipeline through a real LangGraph graph."""
 
+import json
+import sys
+from pathlib import Path
+
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
@@ -639,3 +643,75 @@ class TestMockVsRealToggleE2E:
         # Tool was called but NOT mocked (no scenario metadata)
         assert len(recorder.calls) == 1
         assert recorder.calls[0].was_mocked is False
+
+
+# -- 9. MCP Mirroring ----------------------------------------------------------
+
+STUB_SERVER = [sys.executable, str(Path(__file__).with_name("stub_mcp_server.py"))]
+
+
+class TestMirroringE2E:
+    """Mirror tools from a local stdio MCP server, then answer agent calls with the mocks."""
+
+    async def test_mirrored_mock_answers_agent_without_calling_server(self, tmp_path):
+        from stuntdouble.mirroring import ToolMirror
+
+        requests_log = tmp_path / "requests.log"
+        mirror = ToolMirror.for_langgraph(quality="fast")
+        result = mirror.mirror([*STUB_SERVER, "--log", str(requests_log)], server_name="stub")
+
+        assert result == {"mirrored_count": 2, "tools": ["get_invoice", "list_customers"], "server_name": "stub"}
+        assert sorted(mirror.langgraph_registry.list_registered()) == ["get_invoice", "list_customers"]
+
+        recorder = CallRecorder()
+        graph = build_e2e_graph(
+            [
+                make_tool_call("get_invoice", {"invoice_id": "INV-1"}),
+                make_final_response("Invoice loaded."),
+            ],
+            create_mockable_tool_wrapper(mirror.langgraph_registry, recorder=recorder),
+            tools=mirror.to_langchain_tools(),
+        )
+        config = inject_scenario_metadata({}, {"scenario_id": "mirror-e2e"})
+
+        output = await _invoke(graph, config)
+
+        assert output["messages"][-1].content == "Invoice loaded."
+        recorder.assert_called_once("get_invoice")
+        recorder.assert_called_with("get_invoice", invoice_id="INV-1")
+        call = recorder.calls[0]
+        assert call.was_mocked is True
+        assert isinstance(call.result, dict) and call.result
+        tool_message = next(m for m in output["messages"] if isinstance(m, ToolMessage))
+        assert tool_message.name == "get_invoice"
+        assert json.loads(tool_message.content) == call.result
+        # The server was only asked for its tools, never to run one.
+        assert requests_log.read_text().split() == ["initialize", "tools/list"]
+
+    async def test_mirrored_mock_with_llm_generates_parameter_aware_response(self):
+        from stuntdouble.mirroring import ToolMirror
+
+        llm = GenericFakeChatModel(
+            messages=iter([AIMessage(content='```json\n{"invoice_id": "INV-1", "total": 42.5}\n```')])
+        )
+        mirror = ToolMirror.for_langgraph().enable_llm(llm)
+        mirror.mirror(STUB_SERVER, server_name="stub", tools=["get_invoice"])
+
+        assert mirror.langgraph_registry.list_registered() == ["get_invoice"]
+
+        recorder = CallRecorder()
+        graph = build_e2e_graph(
+            [
+                make_tool_call("get_invoice", {"invoice_id": "INV-1"}),
+                make_final_response("Invoice loaded."),
+            ],
+            create_mockable_tool_wrapper(mirror.langgraph_registry, recorder=recorder),
+            tools=mirror.to_langchain_tools(),
+        )
+        config = inject_scenario_metadata({}, {"scenario_id": "mirror-llm-e2e"})
+
+        await _invoke(graph, config)
+
+        assert recorder.calls[0].was_mocked is True
+        assert recorder.calls[0].result == {"invoice_id": "INV-1", "total": 42.5}
+        assert mirror.get_llm_stats()["llm_calls"] == 1
