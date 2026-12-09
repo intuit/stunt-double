@@ -758,6 +758,7 @@ class TestMirroringErrorsE2E:
 
     async def test_http_server_unreachable(self):
         pytest.importorskip("httpx")
+        pytest.importorskip("mcp")
         from stuntdouble.mirroring import ToolMirror
 
         with socket.socket() as sock:
