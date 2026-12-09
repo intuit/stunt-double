@@ -94,7 +94,9 @@ class CallRecord:
 def _json_safe(value: Any) -> Any:
     """Return value with anything JSON can't represent converted to a string, keeping its structure."""
     try:
-        return json.loads(json.dumps(value, default=str))
+        # json.dumps writes NaN and +/-Infinity as bare tokens, which strict encoders reject;
+        # parse_constant turns them back into the strings "NaN", "Infinity" and "-Infinity"
+        return json.loads(json.dumps(value, default=str), parse_constant=str)
     except (TypeError, ValueError):  # e.g. dict keys that aren't str, int, float, bool or None
         return str(value)
 

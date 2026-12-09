@@ -133,6 +133,19 @@ class TestCallRecordToDict:
         assert exported["result"]["obj"] == str(object)
         json.dumps(exported)
 
+    def test_non_finite_floats_become_strings(self):
+        record = CallRecord(
+            tool_name="t",
+            args={"limit": float("inf")},
+            result={"id": "CUST-001", "metrics": {"score": float("nan"), "low": float("-inf")}},
+        )
+
+        exported = record.to_dict()
+
+        assert exported["args"] == {"limit": "Infinity"}
+        assert exported["result"] == {"id": "CUST-001", "metrics": {"score": "NaN", "low": "-Infinity"}}
+        json.dumps(exported, allow_nan=False)
+
     def test_result_that_cannot_be_converted_becomes_a_string(self):
         # tuple keys can't be JSON object keys, even with default=str
         record = CallRecord(tool_name="t", args={}, result={(1, 2): "x"})
