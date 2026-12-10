@@ -1,7 +1,9 @@
 """End-to-end integration tests — full StuntDouble pipeline through a real LangGraph graph."""
 
 import json
+import socket
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -715,3 +717,85 @@ class TestMirroringE2E:
         assert recorder.calls[0].was_mocked is True
         assert recorder.calls[0].result == {"invoice_id": "INV-1", "total": 42.5}
         assert mirror.get_llm_stats()["llm_calls"] == 1
+
+
+class TestMirroringErrorsE2E:
+    """Mirroring fails with a clear error when the MCP server is unusable, and the mirror stays usable."""
+
+    @pytest.mark.parametrize(
+        ("command", "read_timeout", "message"),
+        [
+            pytest.param(["/nonexistent/mcp-server"], 5.0, "No such file or directory", id="command-not-found"),
+            pytest.param(
+                [*STUB_SERVER, "--fail", "exit"], 5.0, "stub: cannot start, missing config", id="exits-on-start"
+            ),
+            pytest.param(
+                [*STUB_SERVER, "--fail", "hang"],
+                0.5,
+                "No JSON-RPC response from server within 0.5s",
+                id="never-answers",
+            ),
+            pytest.param(
+                [*STUB_SERVER, "--fail", "garbage"], 0.5, "No JSON-RPC response from server within 0.5s", id="not-json"
+            ),
+            pytest.param([*STUB_SERVER, "--fail", "error"], 5.0, "backend down", id="json-rpc-error"),
+        ],
+    )
+    async def test_stdio_server_failure(self, command, read_timeout, message):
+        from stuntdouble.mirroring import ToolMirror
+
+        mirror = ToolMirror.for_langgraph(quality="fast")
+        started = time.monotonic()
+
+        with pytest.raises(RuntimeError, match="Failed to discover tools from server 'stub'") as exc_info:
+            mirror.mirror(command, server_name="stub", read_timeout=read_timeout)
+
+        assert message in str(exc_info.value)
+        assert time.monotonic() - started < read_timeout + 5
+        assert mirror.langgraph_registry.list_registered() == []
+        # The same mirror still works once a healthy server is available.
+        assert mirror.mirror(STUB_SERVER, server_name="stub")["mirrored_count"] == 2
+
+    async def test_http_server_unreachable(self):
+        pytest.importorskip("httpx")
+        pytest.importorskip("mcp")
+        from stuntdouble.mirroring import ToolMirror
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]  # closed again on exit, so connections are refused
+        mirror = ToolMirror.for_langgraph(quality="fast")
+
+        with pytest.raises(RuntimeError, match="Failed to discover tools from server 'stub'") as exc_info:
+            mirror.mirror(
+                http_url=f"http://127.0.0.1:{port}/mcp",
+                transport="streamable-http",
+                server_name="stub",
+                read_timeout=2.0,
+            )
+
+        assert "connection failed" in str(exc_info.value)
+        assert mirror.langgraph_registry.list_registered() == []
+
+    async def test_agent_runs_with_tools_mirrored_before_a_failed_mirror(self):
+        from stuntdouble.mirroring import ToolMirror
+
+        mirror = ToolMirror.for_langgraph(quality="fast")
+        mirror.mirror(STUB_SERVER, server_name="stub")
+        with pytest.raises(RuntimeError):
+            mirror.mirror([*STUB_SERVER, "--fail", "exit"], server_name="broken")
+
+        recorder = CallRecorder()
+        graph = build_e2e_graph(
+            [
+                make_tool_call("list_customers", {"status": "active"}),
+                make_final_response("Listed."),
+            ],
+            create_mockable_tool_wrapper(mirror.langgraph_registry, recorder=recorder),
+            tools=mirror.to_langchain_tools(),
+        )
+
+        output = await _invoke(graph, inject_scenario_metadata({}, {"scenario_id": "mirror-after-failure"}))
+
+        assert output["messages"][-1].content == "Listed."
+        assert recorder.calls[0].was_mocked is True
