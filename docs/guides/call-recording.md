@@ -114,8 +114,12 @@ The recorder is attached to the **wrapper**, not the registry. Every tool call t
 | Method | Description | Return Type |
 |--------|-------------|-------------|
 | `was_called(tool, **args)` | Check if tool was called (optionally with specific args) | `bool` |
-| `call_count(tool)` | Get number of calls to a tool | `int` |
-| `get_calls(tool=None)` | Get list of `CallRecord` objects | `list[CallRecord]` |
+| `call_count(tool=None, *, scenario_id=None, thread_id=None, invocation_id=None)` | Get number of calls, optionally for one tool, scenario, thread or invocation | `int` |
+| `get_calls(tool=None, *, scenario_id=None, thread_id=None, invocation_id=None)` | Get list of `CallRecord` objects, optionally for one tool, scenario, thread or invocation | `list[CallRecord]` |
+| `for_thread(thread_id)` | Recorder holding only that thread's calls (see [Concurrent Runs](#concurrent-runs)) | `CallRecorder` |
+| `for_scenario(scenario_id)` | Recorder holding only that scenario's calls | `CallRecorder` |
+| `for_invocation(invocation_id)` | Recorder holding only that invocation's calls | `CallRecorder` |
+| `to_dicts()` | Every call as a JSON-serializable dict | `list[dict]` |
 | `get_last_call(tool)` | Get the most recent call | `CallRecord \| None` |
 | `get_first_call(tool)` | Get the first call | `CallRecord \| None` |
 | `get_args(tool, call_index=-1)` | Get arguments from a specific call | `dict \| None` |
@@ -210,6 +214,10 @@ Each recorded call is a `CallRecord` with these properties:
 | `was_mocked` | `bool` | Whether a mock was used |
 | `duration_ms` | `float` | Call duration in milliseconds |
 | `scenario_id` | `str \| None` | Scenario ID from metadata |
+| `thread_id` | `str \| None` | LangGraph thread ID from `config["configurable"]["thread_id"]`, `None` if none was set |
+| `invocation_id` | `str \| None` | `config["configurable"]["invocation_id"]`, `None` if none was set |
+
+`record.to_dict()` returns the same fields as a JSON-serializable dict. `args` and `result` keep their structure, with anything JSON can't represent (a `ToolMessage`, a `datetime`) converted to a string. `error` becomes `"<ExceptionType>: <message>"`.
 
 ### Inspecting CallRecords
 
@@ -335,6 +343,36 @@ wrapper = create_mockable_tool_wrapper(
     tools=all_tools,            # Enable signature validation
     validate_signatures=True,   # Validate mock signatures at runtime
 )
+```
+
+---
+
+## Concurrent Runs
+
+Build the registry, wrapper and recorder once and share them across graph invocations, as in an eval harness that runs scenarios concurrently. Every call lands in the one recorder, tagged with the `scenario_id` from `scenario_metadata` and the LangGraph `thread_id`. To assert on one run, select its calls:
+
+```python
+await asyncio.gather(
+    graph.ainvoke(state_a, config={"configurable": {"thread_id": "run-a", "scenario_metadata": md_a}}),
+    graph.ainvoke(state_b, config={"configurable": {"thread_id": "run-b", "scenario_metadata": md_b}}),
+)
+
+recorder.for_thread("run-a").assert_called_once("create_invoice")
+recorder.for_scenario("refund").assert_call_order("get_customer", "issue_refund")
+
+# or query directly
+recorder.get_calls("create_invoice", thread_id="run-b")
+recorder.call_count(scenario_id="refund")
+```
+
+`for_thread` and `for_scenario` return a snapshot, so take them after the run. All query and assertion methods work on the result. The filters combine, and a call recorded without a scenario or thread ID matches no filter on it.
+
+A thread can hold several invocations and a scenario can run many times, so these filters can't separate two runs that share both. LangGraph doesn't put a per-invocation ID in the tool's config, so set your own as `invocation_id` next to `thread_id`, the same key scenario mocking uses to keep reproducible outputs apart:
+
+```python
+await graph.ainvoke(state, config={"configurable": {"thread_id": "run-a", "invocation_id": "attempt-2", "scenario_metadata": md}})
+
+recorder.for_invocation("attempt-2").assert_called_once("create_invoice")
 ```
 
 ---

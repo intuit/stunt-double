@@ -438,8 +438,9 @@ print(recorder.summary())
 | Method | Description |
 |--------|-------------|
 | `was_called(tool, **args)` | Check if tool was called (optionally with specific args) |
-| `call_count(tool)` | Get number of calls to a tool |
-| `get_calls(tool)` | Get list of `CallRecord` objects |
+| `call_count(tool=None, *, scenario_id=None, thread_id=None, invocation_id=None)` | Get number of calls, optionally for one tool, scenario, thread or invocation |
+| `get_calls(tool=None, *, scenario_id=None, thread_id=None, invocation_id=None)` | Get list of `CallRecord` objects, optionally for one tool, scenario, thread or invocation |
+| `for_thread(thread_id)` / `for_scenario(scenario_id)` / `for_invocation(invocation_id)` | Recorder with only that thread's, scenario's or invocation's calls, for asserting on one run of several that share a recorder |
 | `get_last_call(tool)` | Get the most recent call |
 | `get_first_call(tool)` | Get the first call |
 | `get_args(tool, index=-1)` | Get arguments from a specific call |
@@ -470,6 +471,8 @@ print(recorder.summary())
 | `was_mocked` | Whether a mock was used |
 | `duration_ms` | Call duration in milliseconds |
 | `scenario_id` | Scenario ID from metadata |
+| `thread_id` | LangGraph thread ID from `config["configurable"]`, `None` if none was set |
+| `invocation_id` | `config["configurable"]["invocation_id"]`, `None` if none was set |
 
 ---
 

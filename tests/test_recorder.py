@@ -6,6 +6,9 @@ Tests:
 - CallRecorder: Recording and verification of tool calls
 """
 
+import json
+from datetime import datetime
+
 import pytest
 
 from stuntdouble.exceptions import MockAssertionError
@@ -76,6 +79,81 @@ class TestCallRecord:
 
         repr_str = repr(record)
         assert "error" in repr_str
+
+
+class TestCallRecordToDict:
+    """Tests for the JSON-safe export of a CallRecord."""
+
+    def test_exports_all_fields_with_identifiers(self):
+        record = CallRecord(
+            tool_name="get_customer",
+            args={"customer_id": "123"},
+            result={"name": "Acme"},
+            was_mocked=True,
+            scenario_id="s1",
+            thread_id="t1",
+            invocation_id="i1",
+            duration_ms=1.5,
+            timestamp=100.0,
+        )
+
+        assert record.to_dict() == {
+            "tool_name": "get_customer",
+            "args": {"customer_id": "123"},
+            "result": {"name": "Acme"},
+            "error": None,
+            "timestamp": 100.0,
+            "duration_ms": 1.5,
+            "was_mocked": True,
+            "scenario_id": "s1",
+            "thread_id": "t1",
+            "invocation_id": "i1",
+        }
+
+    def test_missing_identifiers_are_exported_as_none(self):
+        exported = CallRecord(tool_name="t", args={}).to_dict()
+
+        assert exported["scenario_id"] is None
+        assert exported["thread_id"] is None
+        assert exported["invocation_id"] is None
+
+    def test_error_is_exported_as_a_string(self):
+        record = CallRecord(tool_name="t", args={}, error=ValueError("bad input"))
+
+        assert record.to_dict()["error"] == "ValueError: bad input"
+
+    def test_values_json_cannot_represent_become_strings_and_keep_their_structure(self):
+        when = datetime(2026, 1, 2, 3, 4, 5)
+        record = CallRecord(tool_name="t", args={"when": when}, result={"items": [1, when], "obj": object})
+
+        exported = record.to_dict()
+
+        assert exported["args"] == {"when": str(when)}
+        assert exported["result"]["items"] == [1, str(when)]
+        assert exported["result"]["obj"] == str(object)
+        json.dumps(exported)
+
+    def test_non_finite_floats_become_strings(self):
+        record = CallRecord(
+            tool_name="t",
+            args={"limit": float("inf")},
+            result={"id": "CUST-001", "metrics": {"score": float("nan"), "low": float("-inf")}},
+        )
+
+        exported = record.to_dict()
+
+        assert exported["args"] == {"limit": "Infinity"}
+        assert exported["result"] == {"id": "CUST-001", "metrics": {"score": "NaN", "low": "-Infinity"}}
+        json.dumps(exported, allow_nan=False)
+
+    def test_result_that_cannot_be_converted_becomes_a_string(self):
+        # tuple keys can't be JSON object keys, even with default=str
+        record = CallRecord(tool_name="t", args={}, result={(1, 2): "x"})
+
+        exported = record.to_dict()
+
+        assert exported["result"] == str({(1, 2): "x"})
+        json.dumps(exported)
 
 
 class TestCallRecorder:
@@ -266,6 +344,143 @@ class TestCallRecorder:
         summary = recorder.summary()
 
         assert "No calls recorded" in summary
+
+
+class TestCallRecorderIdentity:
+    """Telling apart calls from different scenarios and threads that share one recorder (#65)."""
+
+    def _recorder(self) -> CallRecorder:
+        recorder = CallRecorder()
+        recorder.record("search", {"q": "a"}, scenario_id="s1", thread_id="t1")
+        recorder.record("search", {"q": "b"}, scenario_id="s2", thread_id="t2")
+        recorder.record("fetch", {"id": 1}, scenario_id="s1", thread_id="t1")
+        recorder.record("search", {"q": "c"}, scenario_id="s1", thread_id="t3")
+        recorder.record("search", {"q": "d"})
+        return recorder
+
+    def test_record_stores_thread_id(self):
+        record = CallRecorder().record("t", {}, scenario_id="s1", thread_id="t1")
+
+        assert record.scenario_id == "s1"
+        assert record.thread_id == "t1"
+
+    def test_get_calls_filters_by_scenario(self):
+        calls = self._recorder().get_calls(scenario_id="s1")
+
+        assert [c.args for c in calls] == [{"q": "a"}, {"id": 1}, {"q": "c"}]
+
+    def test_get_calls_filters_by_thread(self):
+        calls = self._recorder().get_calls(thread_id="t1")
+
+        assert [c.args for c in calls] == [{"q": "a"}, {"id": 1}]
+
+    def test_filters_combine_with_each_other_and_with_the_tool_name(self):
+        recorder = self._recorder()
+
+        assert [c.args for c in recorder.get_calls("search", scenario_id="s1", thread_id="t1")] == [{"q": "a"}]
+        assert [c.args for c in recorder.get_calls("search", scenario_id="s1")] == [{"q": "a"}, {"q": "c"}]
+        assert recorder.get_calls("fetch", scenario_id="s2") == []
+
+    def test_call_count_takes_the_same_filters(self):
+        recorder = self._recorder()
+
+        assert recorder.call_count(scenario_id="s1") == 3
+        assert recorder.call_count("search", thread_id="t1") == 1
+        assert recorder.call_count("search", scenario_id="s1", thread_id="t3") == 1
+        assert recorder.call_count(thread_id="unknown") == 0
+
+    def test_invocation_filter_tells_apart_two_runs_on_one_thread(self):
+        recorder = CallRecorder()
+        recorder.record("search", {"q": "first"}, scenario_id="s1", thread_id="t1", invocation_id="i1")
+        recorder.record("search", {"q": "second"}, scenario_id="s1", thread_id="t1", invocation_id="i2")
+        recorder.record("search", {"q": "none"}, scenario_id="s1", thread_id="t1")
+
+        assert recorder.call_count(thread_id="t1") == 3
+        assert [c.args for c in recorder.get_calls(invocation_id="i1")] == [{"q": "first"}]
+        assert recorder.call_count("search", thread_id="t1", invocation_id="i2") == 1
+        assert recorder.call_count(invocation_id="i3") == 0
+
+    def test_for_invocation_returns_a_recorder_for_that_run(self):
+        recorder = CallRecorder()
+        recorder.record("search", {"q": "first"}, thread_id="t1", invocation_id="i1")
+        recorder.record("search", {"q": "second"}, thread_id="t1", invocation_id="i2")
+
+        run = recorder.for_invocation("i2")
+
+        run.assert_called_once("search")
+        run.assert_called_with("search", q="second")
+        assert [c.invocation_id for c in run.calls] == ["i2"]
+
+    def test_unfiltered_queries_are_unchanged(self):
+        recorder = self._recorder()
+
+        assert recorder.call_count() == 5
+        assert recorder.call_count("search") == 4
+        assert len(recorder.get_calls()) == 5
+        assert len(recorder.get_calls("search")) == 4
+
+    def test_calls_without_identifiers_stay_recorded_but_match_no_filter(self):
+        recorder = self._recorder()
+
+        assert recorder.get_calls("search")[-1].args == {"q": "d"}
+        assert {"q": "d"} not in [c.args for c in recorder.get_calls(scenario_id="s1")]
+        assert {"q": "d"} not in [c.args for c in recorder.get_calls(thread_id="t1")]
+
+    def test_for_thread_view_supports_counts_and_assertions(self):
+        view = self._recorder().for_thread("t1")
+
+        assert len(view) == 2
+        assert view.call_count("search") == 1
+        view.assert_called_once("search")
+        view.assert_called_with("search", q="a")
+        view.assert_not_called("unknown")
+        view.assert_call_order("search", "fetch")
+        assert view.get_last_call("search").args == {"q": "a"}
+
+    def test_view_assertions_do_not_see_calls_from_other_threads(self):
+        view = self._recorder().for_thread("t1")
+
+        with pytest.raises(MockAssertionError):
+            view.assert_called_with("search", q="b")
+
+    def test_for_scenario_view_supports_counts_and_assertions(self):
+        view = self._recorder().for_scenario("s1")
+
+        view.assert_called_times("search", 2)
+        view.assert_called("fetch")
+        assert [c.thread_id for c in view.calls] == ["t1", "t1", "t3"]
+
+    def test_view_of_an_unknown_id_is_empty(self):
+        view = self._recorder().for_thread("unknown")
+
+        assert len(view) == 0
+        view.assert_not_called("search")
+
+    def test_view_is_a_snapshot(self):
+        recorder = self._recorder()
+        view = recorder.for_thread("t1")
+
+        recorder.record("search", {"q": "later"}, thread_id="t1")
+        recorder.clear()
+
+        assert len(view) == 2
+
+    def test_to_dicts_exports_every_call_in_order(self):
+        exported = self._recorder().to_dicts()
+
+        assert [(d["tool_name"], d["scenario_id"], d["thread_id"]) for d in exported] == [
+            ("search", "s1", "t1"),
+            ("search", "s2", "t2"),
+            ("fetch", "s1", "t1"),
+            ("search", "s1", "t3"),
+            ("search", None, None),
+        ]
+        json.dumps(exported)
+
+    def test_filtered_view_exports_only_its_calls(self):
+        exported = self._recorder().for_thread("t1").to_dicts()
+
+        assert [d["args"] for d in exported] == [{"q": "a"}, {"id": 1}]
 
 
 class TestCallRecorderAssertions:

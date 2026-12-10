@@ -27,7 +27,7 @@ from langgraph.prebuilt.tool_node import (
 )
 from langgraph.types import Command
 
-from stuntdouble.config import get_scenario_metadata
+from stuntdouble.config import get_configurable_context, get_scenario_metadata
 from stuntdouble.exceptions import (
     InputNotMatchedError,
     MissingMockError,
@@ -177,6 +177,8 @@ def create_mockable_tool_wrapper(
         tool_call_id = tool_call["id"]
         scenario_metadata = get_scenario_metadata(request)
         scenario_id = scenario_metadata.get("scenario_id", "unknown") if scenario_metadata else None
+        thread_id = _get_configurable_id(request, "thread_id")
+        invocation_id = _get_configurable_id(request, "invocation_id")
 
         # Helper to record calls - wrapped in try-except to never mask original errors
         def _record_call(
@@ -196,6 +198,8 @@ def create_mockable_tool_wrapper(
                         duration_ms=duration_ms,
                         was_mocked=was_mocked,
                         scenario_id=scenario_id,
+                        thread_id=thread_id,
+                        invocation_id=invocation_id,
                     )
                 except Exception as recording_error:
                     # Log but don't raise - recording should never interfere
@@ -331,6 +335,17 @@ def create_mockable_tool_wrapper(
                 raise
 
     return mockable_tool_wrapper
+
+
+def _get_configurable_id(request: ToolCallRequest, key: str) -> str | None:
+    """Return configurable[key] from the run config as a string, or None if it was not set.
+
+    Used for "thread_id" (set by LangGraph callers that use a checkpointer) and
+    "invocation_id" (set by callers who need to tell invocations on one thread apart).
+    """
+    config = request.runtime.config if request.runtime else None
+    value = get_configurable_context(cast("dict[str, Any] | None", config)).get(key)
+    return None if value is None else str(value)
 
 
 def _build_tool_response(result: Any, tool_name: str, tool_call_id: str | None, tool: Any) -> ToolMessage | Command:
