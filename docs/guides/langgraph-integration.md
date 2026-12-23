@@ -321,6 +321,26 @@ def search_mock(scenario_metadata):
 
 Mocks only receive the tool's arguments, so they can't see the ID of the tool call. Pass `tool_call_id=""` and the wrapper fills it in. For a `Command`, this covers `ToolMessage` objects under the `"messages"` key of a dict update (one message or a list) and in a list update. Messages written as dicts, and an `update` given as `(key, value)` pairs, are returned unchanged.
 
+### Pausing for Human Input from a Mock
+
+A mock can call LangGraph's `interrupt()`, for tools that wait for a person. The graph pauses as it does for the real tool, whatever `strict_mock_errors` is set to, and needs a checkpointer and a `thread_id` in the same way.
+
+```python
+from langgraph.types import Command, interrupt
+
+registry.mock("issue_refund").returns_fn(
+    lambda amount: {"refunded": amount, "approved_by": interrupt({"approve_refund": amount})}
+)
+
+config = inject_scenario_metadata({"configurable": {"thread_id": "t1"}}, {"scenario_id": "refund"})
+result = await graph.ainvoke(state, config=config)
+result["__interrupt__"]  # the pending approval
+
+await graph.ainvoke(Command(resume="Dana"), config=config)
+```
+
+Resuming runs the mock again from the start, like a real tool. A `CallRecorder` therefore holds two calls: the paused one, with the interrupt as its `error`, and the completed one.
+
 ### Troubleshooting
 
 #### Mocks Not Working

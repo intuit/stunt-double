@@ -21,6 +21,13 @@ file records notable unreleased changes and release summaries.
   shared by concurrent runs can be asserted on per run. `CallRecord.to_dict()`
   and `CallRecorder.to_dicts()` export calls as JSON-serializable dicts.
 
+### Fixed
+
+- **`interrupt()` in mocks**: a mock that calls LangGraph's `interrupt()` now pauses the
+  graph, as the real tool does, and can be resumed with `Command(resume=...)`. With the
+  default `strict_mock_errors=False` the interrupt was returned to the agent as a
+  `Mock error: ` ToolMessage and the run continued.
+
 ## [2.2.0]
 
 This release brings together the changes since 2.1.2: remote MCP discovery and
