@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, cast
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_core.tools.base import _format_output
+from langgraph.errors import GraphBubbleUp
 from langgraph.prebuilt.tool_node import (
     AsyncToolCallWrapper,
     ToolCallRequest,
@@ -83,6 +84,7 @@ def create_mockable_tool_wrapper(
             content is the error message without the "Mock error: " prefix.
             If False (default), both are caught and returned as error
             ToolMessages, which is suitable for evaluation batch runs.
+            A mock that calls LangGraph's interrupt() pauses the graph in both modes.
         tools: Optional list of BaseTool instances. If provided with
             validate_signatures=True, the wrapper validates that mock function
             signatures match the original tool signatures at runtime.
@@ -281,6 +283,12 @@ def create_mockable_tool_wrapper(
                 logger.info(f"Mock conditions not met for '{tool_name}' (scenario: {scenario_id}): {e}")
                 _record_call(error=e, was_mocked=True, start_time=start_time)
                 # Fall through to "no mock" handling below
+
+            except GraphBubbleUp as e:
+                # interrupt() pauses the graph by raising. ToolNode lets this through
+                # for a real tool, so it isn't a mock error in either mode.
+                _record_call(error=e, was_mocked=True, start_time=start_time)
+                raise
 
             except Exception as e:
                 if strict_mock_errors:

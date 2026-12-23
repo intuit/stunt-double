@@ -1212,6 +1212,88 @@ class TestDefaultRegistryAndWrapper:
             default_registry.unregister("default_registry_tool")
 
 
+class TestInterruptInMock:
+    """A mock that calls interrupt() pauses the graph, like the real tool (#106)."""
+
+    def _graph(self, *, is_async, recorder=None, **wrapper_kwargs):
+        """A graph whose tool asks for approval, with a mock that asks for it too."""
+        from langchain_core.tools import tool
+        from langgraph.checkpoint.memory import InMemorySaver
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.types import interrupt
+
+        from stuntdouble import MockToolsRegistry
+        from stuntdouble.wrapper import create_mockable_tool_wrapper
+
+        @tool
+        def issue_refund(amount: int) -> str:
+            """Refund an order once a person approves it."""
+            return f"real refund approved by {interrupt({'approve_refund': amount})}"
+
+        def refund_mock(amount: int) -> str:
+            return f"mock refund approved by {interrupt({'approve_refund': amount})}"
+
+        async def async_refund_mock(amount: int) -> str:
+            return refund_mock(amount)
+
+        registry = MockToolsRegistry()
+        registry.register("issue_refund", mock_fn=lambda md: async_refund_mock if is_async else refund_mock)
+        wrapper = create_mockable_tool_wrapper(registry, recorder=recorder, **wrapper_kwargs)
+
+        builder = StateGraph(MessagesState)
+        builder.add_node("tools", ToolNode([issue_refund], awrap_tool_call=wrapper))
+        builder.add_edge(START, "tools")
+        builder.add_edge("tools", END)
+        return builder.compile(checkpointer=InMemorySaver())
+
+    def _pause_and_resume(self, graph, configurable):
+        """Run until the interrupt, then resume with an approval. Returns both results."""
+        from langchain_core.messages import AIMessage
+        from langgraph.types import Command
+
+        model_call = AIMessage(
+            content="", tool_calls=[{"name": "issue_refund", "args": {"amount": 50}, "id": "call-1"}]
+        )
+        config = {"configurable": {"thread_id": "t1", **configurable}}
+
+        async def run():
+            paused = await graph.ainvoke({"messages": [model_call]}, config=config)
+            return paused, await graph.ainvoke(Command(resume="Dana"), config=config)
+
+        return run_async(run())
+
+    @pytest.mark.parametrize("strict_mock_errors", [False, True])
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_mock_pauses_and_resumes_like_the_real_tool(self, is_async, strict_mock_errors):
+        graph = self._graph(is_async=is_async, strict_mock_errors=strict_mock_errors)
+
+        real_paused, real_done = self._pause_and_resume(graph, {})
+        paused, done = self._pause_and_resume(graph, {"thread_id": "t2", "scenario_metadata": {"scenario_id": "s"}})
+
+        assert [i.value for i in paused["__interrupt__"]] == [{"approve_refund": 50}]
+        assert [i.value for i in paused["__interrupt__"]] == [i.value for i in real_paused["__interrupt__"]]
+        assert len(paused["messages"]) == len(real_paused["messages"]) == 1  # no ToolMessage yet
+        assert real_done["messages"][-1].content == "real refund approved by Dana"
+        assert done["messages"][-1].content == "mock refund approved by Dana"
+        assert done["messages"][-1].status == "success"
+
+    def test_recorder_holds_the_paused_and_the_completed_call(self):
+        from langgraph.errors import GraphInterrupt
+
+        from stuntdouble import CallRecorder
+
+        recorder = CallRecorder()
+        graph = self._graph(is_async=False, recorder=recorder)
+        self._pause_and_resume(graph, {"scenario_metadata": {"scenario_id": "s"}})
+
+        paused, completed = recorder.get_calls("issue_refund")
+        assert isinstance(paused.error, GraphInterrupt)
+        assert completed.error is None
+        assert completed.result == "mock refund approved by Dana"
+        assert paused.was_mocked and completed.was_mocked
+
+
 class TestRecorderIdentity:
     """The wrapper records which thread each call came from (#65)."""
 
