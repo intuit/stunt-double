@@ -221,6 +221,21 @@ def mock_fn(city: str, units: str = "celsius", extra: str): ...
 def mock_fn(city: str, units: str): ...
 ```
 
+### Injected Parameters
+
+A mock receives the arguments in the tool call and nothing else. Parameters that LangGraph fills in on the real tool (`InjectedState`, `InjectedStore`, `InjectedToolCallId` and `ToolRuntime`) aren't part of the signature a mock has to match:
+
+```python
+@tool
+def list_bills(status: str, state: Annotated[dict, InjectedState]) -> list: ...
+
+# ✅ Valid
+def mock_fn(status: str): ...
+
+# ❌ Invalid - 'state' is never passed to a mock
+def mock_fn(status: str, state: dict): ...
+```
+
 ### Async Factories
 
 An async factory's mock only exists once the factory is awaited, so it is checked then:

@@ -21,6 +21,13 @@ file records notable unreleased changes and release summaries.
   shared by concurrent runs can be asserted on per run. `CallRecord.to_dict()`
   and `CallRecorder.to_dicts()` export calls as JSON-serializable dicts.
 
+### Fixed
+
+- **Signature validation and injected parameters**: a mock no longer has to declare the
+  parameters LangGraph fills in on the real tool (`InjectedState`, `InjectedStore`,
+  `InjectedToolCallId` and `ToolRuntime`). They never reach a mock, so one that requires
+  them now fails validation instead of failing when it is called.
+
 ## [2.2.0]
 
 This release brings together the changes since 2.1.2: remote MCP discovery and

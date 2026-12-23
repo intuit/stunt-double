@@ -10,9 +10,11 @@ from __future__ import annotations
 import inspect
 import logging
 from collections.abc import Callable
-from typing import Any
+from typing import Any, get_origin
 
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, InjectedToolCallId
+from langgraph.prebuilt import InjectedState, InjectedStore
+from langgraph.prebuilt.tool_node import ToolRuntime
 
 from stuntdouble.types import MockFn
 
@@ -161,9 +163,26 @@ def validate_mock_callable(tool: BaseTool, mock_callable: Any) -> tuple[bool, st
         return False, f"Error during signature validation: {e}"
 
 
+def _is_filled_by_tool_node(field: Any) -> bool:
+    """True if ToolNode supplies this field of a tool's args_schema, not the model.
+
+    That is graph state, the store, the tool call ID and ToolRuntime. A field marked
+    with a plain InjectedToolArg isn't included: the application adds that one to the
+    tool call itself, so the mock receives it.
+    """
+    markers = (InjectedState, InjectedStore, InjectedToolCallId)
+    if any(isinstance(m, markers) or (isinstance(m, type) and issubclass(m, markers)) for m in field.metadata):
+        return True
+    annotation = get_origin(field.annotation) or field.annotation  # ToolRuntime[Context, State]
+    return isinstance(annotation, type) and issubclass(annotation, ToolRuntime)
+
+
 def _get_tool_parameter_info(tool: BaseTool) -> dict[str, dict[str, Any]]:
     """
     Extract detailed parameter info from a tool's schema.
+
+    Leaves out parameters that ToolNode fills in on the real tool, since a mock only
+    receives the arguments in the tool call.
 
     Handles multiple schema formats:
     - Pydantic v2 models (with model_fields)
@@ -181,6 +200,8 @@ def _get_tool_parameter_info(tool: BaseTool) -> dict[str, dict[str, Any]]:
         if hasattr(schema, "model_fields"):
             # Pydantic v2
             for name, field in schema.model_fields.items():
+                if _is_filled_by_tool_node(field):
+                    continue
                 params[name] = {
                     "required": field.is_required(),
                     "has_default": field.default is not None or not field.is_required(),
