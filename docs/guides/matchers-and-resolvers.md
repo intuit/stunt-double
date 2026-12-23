@@ -82,6 +82,8 @@ matches(pattern, {"amount": 500, "status": "pending"})  # False (status mismatch
 matches(pattern, {"amount": 50, "status": "active"})  # False (amount too low)
 ```
 
+`$exists` combines the same way: `{"amount": {"$exists": True, "$gt": 100}}` needs both.
+
 ### Nested Patterns
 
 Operators work inside nested dict patterns at any depth, which is useful for tools that take structured arguments (`filter`, `customer`, `date_range`, ...). Keys without a `$` prefix are treated as nested fields:

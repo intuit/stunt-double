@@ -114,11 +114,16 @@ class InputMatcher:
         Returns:
             True if field matches
         """
-        # Handle $exists specially - check key presence
+        # Handle $exists specially - check key presence. Any other conditions on
+        # the field still have to match (AND), so go on with the rest of them.
         if isinstance(expected, dict) and "$exists" in expected:
             exists_value = expected["$exists"]
             key_exists = field in actual and actual[field] is not None
-            return bool(key_exists == exists_value)
+            if key_exists != exists_value:
+                return False
+            expected = {op: value for op, value in expected.items() if op != "$exists"}
+            if not expected:
+                return True
 
         # For non-$exists operators, field must exist
         if field not in actual:
