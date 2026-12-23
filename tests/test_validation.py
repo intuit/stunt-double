@@ -362,6 +362,106 @@ class TestKwargsMocks:
         assert validate_mock_signature(GetWeatherTool(), registry.get_mock_fn("get_weather")) == (True, None)
 
 
+class TestInjectedParameters:
+    """Parameters ToolNode fills in on the real tool never reach a mock (#111)."""
+
+    @staticmethod
+    def _tool():
+        from typing import Annotated, Any
+
+        from langchain_core.tools import InjectedToolCallId, tool
+        from langgraph.prebuilt import InjectedState, InjectedStore, ToolRuntime
+
+        @tool
+        def list_bills(
+            status: str,
+            state: Annotated[dict, InjectedState],
+            messages: Annotated[list, InjectedState("messages")],
+            store: Annotated[Any, InjectedStore()],
+            tool_call_id: Annotated[str, InjectedToolCallId],
+            runtime: ToolRuntime[dict, dict],
+            limit: int = 10,
+        ) -> str:
+            """List bills."""
+            return f"{status} bills"
+
+        return list_bills
+
+    def test_mock_without_injected_parameters_passes(self):
+        from stuntdouble.validation import validate_mock_signature
+
+        assert validate_mock_signature(self._tool(), lambda md: lambda status, limit=10: "ok") == (True, None)
+
+    def test_mock_with_optional_injected_parameters_still_passes(self):
+        from stuntdouble.validation import validate_mock_signature
+
+        mock_fn = lambda md: lambda status, limit=10, state=None, runtime=None: "ok"  # noqa: E731
+        assert validate_mock_signature(self._tool(), mock_fn) == (True, None)
+
+    def test_mock_requiring_an_injected_parameter_fails(self):
+        from stuntdouble.validation import validate_mock_signature
+
+        is_valid, error = validate_mock_signature(self._tool(), lambda md: lambda status, state, limit=10: "ok")
+        assert not is_valid
+        assert "Extra required parameters in mock: state" in error
+
+    def test_missing_ordinary_parameter_is_still_reported(self):
+        from stuntdouble.validation import validate_mock_signature
+
+        is_valid, error = validate_mock_signature(self._tool(), lambda md: lambda status: "ok")
+        assert not is_valid
+        assert error.startswith("Missing parameters in mock: limit\n")
+
+    def test_plain_injected_tool_arg_is_still_expected(self):
+        """The application adds these to the tool call, so the mock does receive them."""
+        from typing import Annotated
+
+        from langchain_core.tools import InjectedToolArg, tool
+
+        from stuntdouble.validation import validate_mock_signature
+
+        @tool
+        def list_bills(status: str, user_id: Annotated[str, InjectedToolArg]) -> str:
+            """List bills."""
+            return "ok"
+
+        assert validate_mock_signature(list_bills, lambda md: lambda status, user_id: "ok") == (True, None)
+        is_valid, error = validate_mock_signature(list_bills, lambda md: lambda status: "ok")
+        assert not is_valid
+        assert "Missing parameters in mock: user_id" in error
+
+    @pytest.mark.parametrize("is_mocked", [False, True])
+    def test_real_tool_and_mock_both_run_in_a_graph(self, is_mocked):
+        """The mock takes only the model's arguments, with validation on at both points."""
+        import asyncio
+
+        from langchain_core.messages import AIMessage
+        from langgraph.graph import START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+        from langgraph.store.memory import InMemoryStore
+
+        from stuntdouble import MockToolsRegistry, create_mockable_tool_wrapper
+
+        list_bills = self._tool()
+        registry = MockToolsRegistry()
+        registry.register(
+            "list_bills", mock_fn=lambda md: lambda status, limit=10: f"mocked {status} bills", tool=list_bills
+        )
+        builder = StateGraph(MessagesState)
+        wrapper = create_mockable_tool_wrapper(registry, tools=[list_bills])
+        builder.add_node("tools", ToolNode([list_bills], awrap_tool_call=wrapper))
+        builder.add_edge(START, "tools")
+        graph = builder.compile(store=InMemoryStore())
+
+        model_call = AIMessage(
+            content="", tool_calls=[{"name": "list_bills", "args": {"status": "open"}, "id": "call-1"}]
+        )
+        configurable = {"scenario_metadata": {"scenario_id": "s"}} if is_mocked else {}
+        result = asyncio.run(graph.ainvoke({"messages": [model_call]}, config={"configurable": configurable}))
+
+        assert result["messages"][-1].content == ("mocked open bills" if is_mocked else "open bills")
+
+
 class TestSignatureMismatchError:
     """Tests for SignatureMismatchError exception."""
 
