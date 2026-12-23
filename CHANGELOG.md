@@ -21,6 +21,12 @@ file records notable unreleased changes and release summaries.
   shared by concurrent runs can be asserted on per run. `CallRecord.to_dict()`
   and `CallRecorder.to_dicts()` export calls as JSON-serializable dicts.
 
+### Fixed
+
+- **`$exists` with other conditions on the same field**: `InputMatcher` now checks all of
+  them, e.g. `{"amount": {"$exists": true, "$gt": 100}}` no longer matches `5`. Before,
+  everything next to `$exists` was ignored, including nested fields.
+
 ## [2.2.0]
 
 This release brings together the changes since 2.1.2: remote MCP discovery and

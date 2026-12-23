@@ -2,6 +2,8 @@
 Unit tests for InputMatcher operator-based matching.
 """
 
+import pytest
+
 from stuntdouble.matching import InputMatcher, matches
 
 
@@ -246,6 +248,23 @@ class TestInputMatcherNested:
         assert matcher.matches({"amount": {"$gt": 100}}, {"amount": 50}) is False
         assert matcher.matches({"email": {"$exists": True}}, {"email": "a@b"}) is True
         assert matcher.matches({"email": {"$exists": False}}, {}) is True
+
+    @pytest.mark.parametrize(
+        ("pattern", "actual", "expected"),
+        [
+            ({"amount": {"$exists": True, "$gt": 100}}, {"amount": 150}, True),
+            ({"amount": {"$exists": True, "$gt": 100}}, {"amount": 5}, False),
+            ({"amount": {"$gt": 100, "$exists": True}}, {"amount": 5}, False),
+            ({"amount": {"$exists": True, "$gt": 100}}, {}, False),
+            ({"customer": {"$exists": True, "id": "C1"}}, {"customer": {"id": "C1"}}, True),
+            ({"customer": {"$exists": True, "id": "C1"}}, {"customer": {"id": "C2"}}, False),
+            ({"filter": {"amount": {"$exists": True, "$lt": 10}}}, {"filter": {"amount": 50}}, False),
+            ({"amount": {"$exists": True, "$unknown": 1}}, {"amount": 5}, False),
+        ],
+    )
+    def test_exists_combines_with_other_conditions(self, pattern, actual, expected):
+        """$exists doesn't switch off the other conditions on its field (#110)."""
+        assert InputMatcher().matches(pattern, actual) is expected
 
     def test_nested_via_convenience_function(self):
         """The module-level matches() also supports nested operators."""
