@@ -21,6 +21,13 @@ file records notable unreleased changes and release summaries.
   shared by concurrent runs can be asserted on per run. `CallRecord.to_dict()`
   and `CallRecorder.to_dicts()` export calls as JSON-serializable dicts.
 
+### Fixed
+
+- **Mocks that edit their arguments**: a mock now gets its own copy of the tool call's
+  arguments. Before, a mock that changed one, such as setting an `id` on a `customer`
+  dict and returning it, also changed the model's tool call in the message history and
+  the arguments `CallRecorder` stored.
+
 ## [2.2.0]
 
 This release brings together the changes since 2.1.2: remote MCP discovery and

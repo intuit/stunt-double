@@ -831,6 +831,85 @@ class TestMockResponseTypes:
         assert recorder.get_calls("test_tool")[0].result is command
 
 
+class TestMockEditsItsArguments:
+    """A mock that edits its arguments leaves the tool call and the recording alone (#109)."""
+
+    @pytest.mark.parametrize("is_async", [False, True])
+    def test_history_and_recorder_keep_what_the_model_sent(self, is_async):
+        """Runs the real tool and a mock with the same body through one graph."""
+        from langchain_core.messages import AIMessage
+        from langchain_core.tools import tool
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+
+        from stuntdouble import CallRecorder, MockToolsRegistry
+        from stuntdouble.wrapper import create_mockable_tool_wrapper
+
+        def add_id(customer: dict) -> dict:
+            customer["id"] = "CUST-1"
+            return customer
+
+        async def async_add_id(customer: dict) -> dict:
+            return add_id(customer)
+
+        @tool
+        def create_customer(customer: dict) -> dict:
+            """Create a customer."""
+            return add_id(customer)
+
+        registry = MockToolsRegistry()
+        registry.register("create_customer", mock_fn=lambda md: async_add_id if is_async else add_id)
+        recorder = CallRecorder()
+        wrapper = create_mockable_tool_wrapper(registry, recorder=recorder)
+
+        builder = StateGraph(MessagesState)
+        builder.add_node("tools", ToolNode([create_customer], awrap_tool_call=wrapper))
+        builder.add_edge(START, "tools")
+        builder.add_edge("tools", END)
+        graph = builder.compile()
+
+        def call(configurable):
+            model_call = AIMessage(
+                content="",
+                tool_calls=[{"name": "create_customer", "args": {"customer": {"name": "Acme"}}, "id": "call-1"}],
+            )
+            result = run_async(graph.ainvoke({"messages": [model_call]}, config={"configurable": configurable}))
+            return result["messages"][0].tool_calls[0]["args"], result["messages"][-1].content
+
+        real_args, real_content = call({})
+        mock_args, mock_content = call({"scenario_metadata": {"scenario_id": "s"}})
+
+        assert mock_content == real_content == '{"name": "Acme", "id": "CUST-1"}'
+        assert mock_args == real_args == {"customer": {"name": "Acme"}}
+        real_call, mock_call = recorder.calls
+        assert mock_call.was_mocked and not real_call.was_mocked
+        assert mock_call.args == real_call.args == {"customer": {"name": "Acme"}}
+
+    def test_nested_values_are_copied_too(self):
+        """An edit deeper in the arguments doesn't reach the recorder either."""
+        from stuntdouble import CallRecorder, MockToolsRegistry
+        from stuntdouble.wrapper import create_mockable_tool_wrapper
+
+        def drop_first(order):
+            return order["lines"].pop(0)
+
+        registry = MockToolsRegistry()
+        registry.mock("test_tool").returns_fn(drop_first)
+        recorder = CallRecorder()
+        request = TestCreateMockableToolWrapper()._create_request(
+            tool_args={"order": {"lines": ["a", "b"]}}, scenario_metadata={"scenario_id": "s"}
+        )
+
+        async def never_execute(req):
+            raise AssertionError("the real tool must not run")
+
+        result = run_async(create_mockable_tool_wrapper(registry, recorder=recorder)(request, never_execute))
+
+        assert result.content == "a"
+        assert request.tool_call["args"] == {"order": {"lines": ["a", "b"]}}
+        recorder.assert_called_with("test_tool", order={"lines": ["a", "b"]})
+
+
 class TestWrapperIntegration:
     """Integration tests for wrapper with registry."""
 

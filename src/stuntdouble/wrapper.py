@@ -9,6 +9,7 @@ async resolved mock callables.
 
 from __future__ import annotations
 
+import copy
 import inspect
 import json
 import logging
@@ -266,7 +267,9 @@ def create_mockable_tool_wrapper(
 
             start_time = time.time()
             try:
-                mock_result = mock_callable(**tool_args)
+                # tool_args belongs to the AIMessage in the graph state, and the recorder reads it
+                # after the call: a mock that edits its input must not change either.
+                mock_result = mock_callable(**copy.deepcopy(tool_args))
 
                 if inspect.isawaitable(mock_result):
                     mock_result = await mock_result
