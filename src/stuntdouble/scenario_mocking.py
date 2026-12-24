@@ -202,6 +202,41 @@ class DataDrivenMockFactory:
         # calls to different tools cannot change each other's values.
         self._run_streams: OrderedDict[tuple[str | None, str | None], _RunStream] = OrderedDict()
         self._run_streams_lock = threading.Lock()
+        # resolve() invokes __call__ on every tool call, so {{sequence('X')}} counters
+        # are kept per run (keyed by thread_id / invocation_id from config) to keep
+        # counting across calls in one run while separate runs start fresh.
+        self._run_counters: OrderedDict[tuple[str | None, str | None], dict[str, int]] = OrderedDict()
+        self._run_counters_lock = threading.Lock()
+
+    def _counters_for_run(self, config: dict[str, Any] | None) -> dict[str, int]:
+        """Return the sequence counter dict for the run identified by config.
+
+        Without a run identifier each resolve gets a fresh dict, which matches a
+        direct ``factory(scenario)`` call being a new run.
+        """
+        run_key = _run_key(config)
+        if run_key is None:
+            return {}
+        with self._run_counters_lock:
+            counters = self._run_counters.get(run_key)
+            if counters is None:
+                counters = {}
+                self._run_counters[run_key] = counters
+                while len(self._run_counters) > _MAX_RUN_STREAMS:
+                    self._run_counters.popitem(last=False)
+            else:
+                self._run_counters.move_to_end(run_key)
+            return counters
+
+    def reset_sequences(self, config: dict[str, Any] | None = None) -> None:
+        """Forget sequence state for one run, or for every run when config is None."""
+        with self._run_counters_lock:
+            if config is None:
+                self._run_counters.clear()
+            else:
+                run_key = _run_key(config)
+                if run_key is not None:
+                    self._run_counters.pop(run_key, None)
 
     def _new_rng(self, seed: int | str) -> random.Random:
         """Create the stream for a seed, distinct per tool. String seeds hash stably."""
@@ -242,7 +277,7 @@ class DataDrivenMockFactory:
             return stream.rng
 
     def reset_run_state(self, config: dict[str, Any] | None = None) -> None:
-        """Forget this tool's seeded stream for one run, or for all runs if config is None.
+        """Forget this tool's seeded stream and sequence counters for one run, or for all runs.
 
         The next call in a reset run replays the stream from the start. Use
         MockToolsRegistry.reset_run_state to reset every tool at once.
@@ -250,6 +285,7 @@ class DataDrivenMockFactory:
         Args:
             config: The RunnableConfig identifying the run.
         """
+        self.reset_sequences(config)
         with self._run_streams_lock:
             if config is None:
                 self._run_streams.clear()
@@ -313,9 +349,7 @@ class DataDrivenMockFactory:
         reproducibility = scenario_metadata.get("stuntdouble") or {}
         base_time = _parse_base_time(reproducibility.get("base_time"))
         rng = self._rng_for_call(reproducibility.get("seed"), config)
-        # One counter dict per resolved mock (i.e. per run), shared by all its
-        # calls, so {{sequence('X')}} gives X-001, X-002, ... across calls.
-        sequence_counters: dict[str, int] = {}
+        sequence_counters = self._counters_for_run(config)
 
         def mock_callable(**kwargs: Any) -> Any:
             context = ResolverContext(

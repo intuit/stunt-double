@@ -302,6 +302,14 @@ THREE_STEPS = [["create_invoice"], ["create_invoice"], ["create_invoice"]]
 
 class TestThroughGraph:
     @pytest.mark.asyncio
+    async def test_sequence_increments_across_successive_tool_steps(self):
+        """{{sequence('INV')}} yields INV-001, INV-002, INV-003 on a real multi-step graph."""
+        graph = _build_graph(create_mockable_tool_wrapper(_registry()), THREE_STEPS)
+        scenario = {"mocks": {"create_invoice": [{"output": {"id": "{{sequence('INV')}}"}}]}}
+        values = _values(await _run(graph, scenario), "create_invoice")
+        assert [json.loads(value)["id"] for value in values] == ["INV-001", "INV-002", "INV-003"]
+
+    @pytest.mark.asyncio
     async def test_stream_advances_across_tools_steps(self):
         graph = _build_graph(create_mockable_tool_wrapper(_registry()), THREE_STEPS)
         values = _values(await _run(graph, _scenario(seed=1)), "create_invoice")
