@@ -14,18 +14,27 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
 from langchain_core.messages import ToolMessage
 from langchain_core.tools import BaseTool
+from langchain_core.tools.base import _format_output
 from langgraph.prebuilt.tool_node import (
     AsyncToolCallWrapper,
     ToolCallRequest,
+    msg_content_output,
 )
 from langgraph.types import Command
 
-from stuntdouble.config import get_scenario_metadata
-from stuntdouble.exceptions import InputNotMatchedError, MissingMockError, MockFactoryError
+from stuntdouble.config import get_configurable_context, get_scenario_metadata
+from stuntdouble.exceptions import (
+    InputNotMatchedError,
+    MissingMockError,
+    MockFactoryError,
+    SignatureMismatchError,
+    is_configured_error,
+)
 from stuntdouble.mock_registry import MockToolsRegistry
 
 if TYPE_CHECKING:
@@ -69,6 +78,9 @@ def create_mockable_tool_wrapper(
             (a failing factory, as MockFactoryError) and from mock execution
             instead of catching them and returning ToolMessage(status="error").
             Useful in unit tests where you want fast failure on broken mocks.
+            An error the mock is configured to raise (a data-driven "error" case or
+            MockBuilder.raises()) is re-raised too; when caught, its ToolMessage
+            content is the error message without the "Mock error: " prefix.
             If False (default), both are caught and returned as error
             ToolMessages, which is suitable for evaluation batch runs.
         tools: Optional list of BaseTool instances. If provided with
@@ -165,6 +177,8 @@ def create_mockable_tool_wrapper(
         tool_call_id = tool_call["id"]
         scenario_metadata = get_scenario_metadata(request)
         scenario_id = scenario_metadata.get("scenario_id", "unknown") if scenario_metadata else None
+        thread_id = _get_configurable_id(request, "thread_id")
+        invocation_id = _get_configurable_id(request, "invocation_id")
 
         # Helper to record calls - wrapped in try-except to never mask original errors
         def _record_call(
@@ -184,6 +198,8 @@ def create_mockable_tool_wrapper(
                         duration_ms=duration_ms,
                         was_mocked=was_mocked,
                         scenario_id=scenario_id,
+                        thread_id=thread_id,
+                        invocation_id=invocation_id,
                     )
                 except Exception as recording_error:
                     # Log but don't raise - recording should never interfere
@@ -213,6 +229,9 @@ def create_mockable_tool_wrapper(
             if inspect.isawaitable(mock_callable):
                 try:
                     mock_callable = await cast(Awaitable[Callable[..., Any]], mock_callable)
+                except SignatureMismatchError:
+                    # From the check of an async factory registered with tool=
+                    raise
                 except Exception as e:
                     raise MockFactoryError(tool_name, e) from e
         except MockFactoryError as e:
@@ -229,23 +248,19 @@ def create_mockable_tool_wrapper(
         no_match_reason: str | None = None
 
         if mock_callable is not None:
-            # Runtime signature validation if tools are provided
+            # Runtime signature validation if tools are provided. Check the mock resolved above
+            # rather than calling the factory again: an async factory's mock is only known once awaited.
             if validate_signatures and tool_name in tools_by_name:
-                from stuntdouble.validation import validate_mock_signature
+                from stuntdouble.validation import validate_mock_callable
 
-                tool = tools_by_name[tool_name]
-                mock_fn = registry.get_mock_fn(tool_name)
-                if mock_fn:
-                    is_valid, error_msg = validate_mock_signature(tool, mock_fn, scenario_metadata, config)
-                    if not is_valid:
-                        from stuntdouble.exceptions import SignatureMismatchError
-
-                        logger.error(f"Mock signature mismatch for '{tool_name}': {error_msg}")
-                        raise SignatureMismatchError(
-                            tool_name=tool_name,
-                            expected=f"tool '{tool_name}' parameters",
-                            actual=error_msg or "unknown mismatch",
-                        )
+                is_valid, error_msg = validate_mock_callable(tools_by_name[tool_name], mock_callable)
+                if not is_valid:
+                    logger.error(f"Mock signature mismatch for '{tool_name}': {error_msg}")
+                    raise SignatureMismatchError(
+                        tool_name=tool_name,
+                        expected=f"tool '{tool_name}' parameters",
+                        actual=error_msg or "unknown mismatch",
+                    )
 
             logger.info(f"Using mock for tool '{tool_name}' (scenario: {scenario_id})")
 
@@ -256,17 +271,10 @@ def create_mockable_tool_wrapper(
                 if inspect.isawaitable(mock_result):
                     mock_result = await mock_result
 
-                content = _format_mock_result(mock_result)
-
-                tool_message = ToolMessage(
-                    content=content,
-                    name=tool_name,
-                    tool_call_id=tool_call_id,
-                    status="success",
-                )
+                tool_response = _build_tool_response(mock_result, tool_name, tool_call_id, request.tool)
 
                 _record_call(result=mock_result, was_mocked=True, start_time=start_time)
-                return tool_message
+                return tool_response
 
             except InputNotMatchedError as e:
                 no_match_reason = str(e)
@@ -278,8 +286,17 @@ def create_mockable_tool_wrapper(
                 if strict_mock_errors:
                     _record_call(error=e, was_mocked=True, start_time=start_time)
                     raise
-                logger.exception(f"Error in mock for tool '{tool_name}' (scenario: {scenario_id}): {e}")
                 _record_call(error=e, was_mocked=True, start_time=start_time)
+                if is_configured_error(e):
+                    # The mock simulates the tool failing: show the agent the tool's message.
+                    logger.info(f"Mock for tool '{tool_name}' raised its configured {type(e).__name__}: {e}")
+                    return ToolMessage(
+                        content=str(e),
+                        name=tool_name,
+                        tool_call_id=tool_call_id,
+                        status="error",
+                    )
+                logger.exception(f"Error in mock for tool '{tool_name}' (scenario: {scenario_id}): {e}")
                 return ToolMessage(
                     content=f"Mock error: {str(e)}",
                     name=tool_name,
@@ -318,6 +335,103 @@ def create_mockable_tool_wrapper(
                 raise
 
     return mockable_tool_wrapper
+
+
+def _get_configurable_id(request: ToolCallRequest, key: str) -> str | None:
+    """Return configurable[key] from the run config as a string, or None if it was not set.
+
+    Used for "thread_id" (set by LangGraph callers that use a checkpointer) and
+    "invocation_id" (set by callers who need to tell invocations on one thread apart).
+    """
+    config = request.runtime.config if request.runtime else None
+    value = get_configurable_context(cast("dict[str, Any] | None", config)).get(key)
+    return None if value is None else str(value)
+
+
+def _build_tool_response(result: Any, tool_name: str, tool_call_id: str | None, tool: Any) -> ToolMessage | Command:
+    """
+    Convert a mock's return value into what the real tool path would return.
+
+    ToolMessage and Command results pass through. A (content, artifact) tuple becomes a
+    ToolMessage with an artifact when the tool declares response_format="content_and_artifact";
+    its content is kept as is when it is a list of content blocks, as the real tool keeps it.
+    Anything else is formatted as the content of a successful ToolMessage.
+
+    Args:
+        result: Raw result from mock function
+        tool_name: Name of the tool being mocked
+        tool_call_id: ID of the current tool call
+        tool: The tool being mocked, if known
+
+    Returns:
+        ToolMessage or Command to return from the wrapper
+    """
+    if isinstance(result, Command):
+        return _fill_command_messages(result, tool_name, tool_call_id)
+    if isinstance(result, ToolMessage):
+        return _fill_tool_message(result, tool_name, tool_call_id)
+
+    artifact = None
+    content: str | list[Any]
+    is_pair = isinstance(result, tuple) and len(result) == 2
+    if is_pair and getattr(tool, "response_format", None) == "content_and_artifact":
+        result, artifact = result
+        # A real tool's content goes through LangChain's output formatting and then ToolNode's
+        # normalization; ToolNode does neither for a wrapper's result. The formatting differs by
+        # langchain-core version (newer ones turn a tuple of content blocks into a list), so use
+        # the installed one rather than a copy of it.
+        formatted = _format_output(result, artifact, tool_call_id or "", tool_name, "success")
+        if isinstance(formatted, ToolMessage):
+            result = formatted.content
+        content = cast("str | list[Any]", msg_content_output(result))
+    else:
+        content = _format_mock_result(result)
+
+    return ToolMessage(
+        content=content,
+        name=tool_name,
+        tool_call_id=tool_call_id,
+        artifact=artifact,
+        status="success",
+    )
+
+
+def _fill_tool_message(message: ToolMessage, tool_name: str, tool_call_id: str | None) -> ToolMessage:
+    """Return a copy of message with a missing name or tool_call_id filled in.
+
+    A copy, because a mock may hand back the same message on every call.
+    """
+    update: dict[str, str | None] = {}
+    if not message.name:
+        update["name"] = tool_name
+    if not message.tool_call_id and tool_call_id:
+        update["tool_call_id"] = tool_call_id
+    return message.model_copy(update=update)
+
+
+def _fill_command_messages(command: Command, tool_name: str, tool_call_id: str | None) -> Command:
+    """Fill in missing fields on the ToolMessages inside a Command's update.
+
+    Mocks only receive the tool's arguments, so they can't know the tool_call_id that a real
+    tool gets through InjectedToolCallId. ToolNode doesn't validate a wrapper's result, so an
+    unmatched ToolMessage would otherwise go unnoticed until the next model call.
+    """
+
+    def fill(messages: Any) -> Any:
+        if isinstance(messages, ToolMessage):
+            return _fill_tool_message(messages, tool_name, tool_call_id)
+        if isinstance(messages, list):
+            return [
+                _fill_tool_message(m, tool_name, tool_call_id) if isinstance(m, ToolMessage) else m for m in messages
+            ]
+        return messages
+
+    update = command.update
+    if isinstance(update, dict) and "messages" in update:
+        return replace(command, update={**update, "messages": fill(update["messages"])})
+    if isinstance(update, list):
+        return replace(command, update=fill(update))
+    return command
 
 
 def _format_mock_result(result: Any) -> str:

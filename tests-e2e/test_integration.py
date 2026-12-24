@@ -1,8 +1,14 @@
 """End-to-end integration tests — full StuntDouble pipeline through a real LangGraph graph."""
 
+import json
+import socket
+import sys
+import time
+from pathlib import Path
+
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from langgraph.graph import START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
@@ -100,6 +106,69 @@ async def _invoke(graph, config, user_message="test"):
         {"messages": [HumanMessage(content=user_message)]},
         config=config,
     )
+
+
+async def test_catalog_discovery_to_local_langgraph_mock(monkeypatch):
+    """Import a remote catalog and answer an agent tool call without a live backend."""
+    httpx = pytest.importorskip("httpx")
+    from stuntdouble.mirroring import ToolMirror
+
+    schema = {
+        "type": "object",
+        "properties": {"customer_id": {"type": "string", "minLength": 1}},
+        "required": ["customer_id"],
+        "additionalProperties": False,
+    }
+    requests = []
+
+    def respond(request):
+        requests.append((request.method, str(request.url), request.headers.get("Authorization")))
+        assert request.method == "GET"
+        assert str(request.url) == "https://registry.example/api/tool-catalog"
+        return httpx.Response(
+            200,
+            json={
+                "tools": [
+                    {
+                        "tool_name": "get_customer",
+                        "server_path": "/customers",
+                        "description": "Look up a customer by ID",
+                        "input_schema": schema,
+                    }
+                ]
+            },
+        )
+
+    original_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda **kwargs: original_client(transport=httpx.MockTransport(respond), **kwargs)
+    )
+    mirror = ToolMirror.for_langgraph(quality="fast")
+    result = mirror.mirror(
+        registry_url="https://registry.example",
+        headers={"Authorization": "Bearer synthetic-test-token"},
+    )
+    assert result["mirrored_count"] == 1
+    mirror.customize("get_customer", {"id": "C1", "name": "Catalog customer"})
+    tools = mirror.to_langchain_tools()
+    assert tools[0].args_schema == schema
+    recorder = CallRecorder()
+    graph = build_e2e_graph(
+        [
+            make_tool_call("get_customer", {"customer_id": "C1"}),
+            make_final_response("Customer loaded."),
+        ],
+        create_mockable_tool_wrapper(mirror.langgraph_registry, recorder=recorder),
+        tools=tools,
+    )
+    config = inject_scenario_metadata({}, {"scenario_id": "catalog-discovery-e2e"})
+
+    output = await _invoke(graph, config)
+
+    assert output["messages"][-1].content == "Customer loaded."
+    assert recorder.calls[0].was_mocked is True
+    assert recorder.calls[0].result == {"id": "C1", "name": "Catalog customer"}
+    assert requests == [("GET", "https://registry.example/api/tool-catalog", "Bearer synthetic-test-token")]
 
 
 # -- 1. Fluent Builder -------------------------------------------------------
@@ -576,3 +645,157 @@ class TestMockVsRealToggleE2E:
         # Tool was called but NOT mocked (no scenario metadata)
         assert len(recorder.calls) == 1
         assert recorder.calls[0].was_mocked is False
+
+
+# -- 9. MCP Mirroring ----------------------------------------------------------
+
+STUB_SERVER = [sys.executable, str(Path(__file__).with_name("stub_mcp_server.py"))]
+
+
+class TestMirroringE2E:
+    """Mirror tools from a local stdio MCP server, then answer agent calls with the mocks."""
+
+    async def test_mirrored_mock_answers_agent_without_calling_server(self, tmp_path):
+        from stuntdouble.mirroring import ToolMirror
+
+        requests_log = tmp_path / "requests.log"
+        mirror = ToolMirror.for_langgraph(quality="fast")
+        result = mirror.mirror([*STUB_SERVER, "--log", str(requests_log)], server_name="stub")
+
+        assert result == {"mirrored_count": 2, "tools": ["get_invoice", "list_customers"], "server_name": "stub"}
+        assert sorted(mirror.langgraph_registry.list_registered()) == ["get_invoice", "list_customers"]
+
+        recorder = CallRecorder()
+        graph = build_e2e_graph(
+            [
+                make_tool_call("get_invoice", {"invoice_id": "INV-1"}),
+                make_final_response("Invoice loaded."),
+            ],
+            create_mockable_tool_wrapper(mirror.langgraph_registry, recorder=recorder),
+            tools=mirror.to_langchain_tools(),
+        )
+        config = inject_scenario_metadata({}, {"scenario_id": "mirror-e2e"})
+
+        output = await _invoke(graph, config)
+
+        assert output["messages"][-1].content == "Invoice loaded."
+        recorder.assert_called_once("get_invoice")
+        recorder.assert_called_with("get_invoice", invoice_id="INV-1")
+        call = recorder.calls[0]
+        assert call.was_mocked is True
+        assert isinstance(call.result, dict) and call.result
+        tool_message = next(m for m in output["messages"] if isinstance(m, ToolMessage))
+        assert tool_message.name == "get_invoice"
+        assert json.loads(tool_message.content) == call.result
+        # The server was only asked for its tools, never to run one.
+        assert requests_log.read_text().split() == ["initialize", "tools/list"]
+
+    async def test_mirrored_mock_with_llm_generates_parameter_aware_response(self):
+        from stuntdouble.mirroring import ToolMirror
+
+        llm = GenericFakeChatModel(
+            messages=iter([AIMessage(content='```json\n{"invoice_id": "INV-1", "total": 42.5}\n```')])
+        )
+        mirror = ToolMirror.for_langgraph().enable_llm(llm)
+        mirror.mirror(STUB_SERVER, server_name="stub", tools=["get_invoice"])
+
+        assert mirror.langgraph_registry.list_registered() == ["get_invoice"]
+
+        recorder = CallRecorder()
+        graph = build_e2e_graph(
+            [
+                make_tool_call("get_invoice", {"invoice_id": "INV-1"}),
+                make_final_response("Invoice loaded."),
+            ],
+            create_mockable_tool_wrapper(mirror.langgraph_registry, recorder=recorder),
+            tools=mirror.to_langchain_tools(),
+        )
+        config = inject_scenario_metadata({}, {"scenario_id": "mirror-llm-e2e"})
+
+        await _invoke(graph, config)
+
+        assert recorder.calls[0].was_mocked is True
+        assert recorder.calls[0].result == {"invoice_id": "INV-1", "total": 42.5}
+        assert mirror.get_llm_stats()["llm_calls"] == 1
+
+
+class TestMirroringErrorsE2E:
+    """Mirroring fails with a clear error when the MCP server is unusable, and the mirror stays usable."""
+
+    @pytest.mark.parametrize(
+        ("command", "read_timeout", "message"),
+        [
+            pytest.param(["/nonexistent/mcp-server"], 5.0, "No such file or directory", id="command-not-found"),
+            pytest.param(
+                [*STUB_SERVER, "--fail", "exit"], 5.0, "stub: cannot start, missing config", id="exits-on-start"
+            ),
+            pytest.param(
+                [*STUB_SERVER, "--fail", "hang"],
+                0.5,
+                "No JSON-RPC response from server within 0.5s",
+                id="never-answers",
+            ),
+            pytest.param(
+                [*STUB_SERVER, "--fail", "garbage"], 0.5, "No JSON-RPC response from server within 0.5s", id="not-json"
+            ),
+            pytest.param([*STUB_SERVER, "--fail", "error"], 5.0, "backend down", id="json-rpc-error"),
+        ],
+    )
+    async def test_stdio_server_failure(self, command, read_timeout, message):
+        from stuntdouble.mirroring import ToolMirror
+
+        mirror = ToolMirror.for_langgraph(quality="fast")
+        started = time.monotonic()
+
+        with pytest.raises(RuntimeError, match="Failed to discover tools from server 'stub'") as exc_info:
+            mirror.mirror(command, server_name="stub", read_timeout=read_timeout)
+
+        assert message in str(exc_info.value)
+        assert time.monotonic() - started < read_timeout + 5
+        assert mirror.langgraph_registry.list_registered() == []
+        # The same mirror still works once a healthy server is available.
+        assert mirror.mirror(STUB_SERVER, server_name="stub")["mirrored_count"] == 2
+
+    async def test_http_server_unreachable(self):
+        pytest.importorskip("httpx")
+        pytest.importorskip("mcp")
+        from stuntdouble.mirroring import ToolMirror
+
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]  # closed again on exit, so connections are refused
+        mirror = ToolMirror.for_langgraph(quality="fast")
+
+        with pytest.raises(RuntimeError, match="Failed to discover tools from server 'stub'") as exc_info:
+            mirror.mirror(
+                http_url=f"http://127.0.0.1:{port}/mcp",
+                transport="streamable-http",
+                server_name="stub",
+                read_timeout=2.0,
+            )
+
+        assert "connection failed" in str(exc_info.value)
+        assert mirror.langgraph_registry.list_registered() == []
+
+    async def test_agent_runs_with_tools_mirrored_before_a_failed_mirror(self):
+        from stuntdouble.mirroring import ToolMirror
+
+        mirror = ToolMirror.for_langgraph(quality="fast")
+        mirror.mirror(STUB_SERVER, server_name="stub")
+        with pytest.raises(RuntimeError):
+            mirror.mirror([*STUB_SERVER, "--fail", "exit"], server_name="broken")
+
+        recorder = CallRecorder()
+        graph = build_e2e_graph(
+            [
+                make_tool_call("list_customers", {"status": "active"}),
+                make_final_response("Listed."),
+            ],
+            create_mockable_tool_wrapper(mirror.langgraph_registry, recorder=recorder),
+            tools=mirror.to_langchain_tools(),
+        )
+
+        output = await _invoke(graph, inject_scenario_metadata({}, {"scenario_id": "mirror-after-failure"}))
+
+        assert output["messages"][-1].content == "Listed."
+        assert recorder.calls[0].was_mocked is True

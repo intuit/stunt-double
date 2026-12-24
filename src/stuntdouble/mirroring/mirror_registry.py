@@ -5,12 +5,15 @@ Manages the lifecycle of mirrored tools: metadata tracking, persistence,
 and registration into LangGraph MockToolsRegistry for ToolNode awrap_tool_call.
 """
 
+import copy
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from .models import (
     MirrorInfo,
@@ -90,6 +93,9 @@ class MirroredToolRegistry:
         # In-memory cache of metadata and mock functions
         self._metadata_cache: dict[str, MirrorMetadata] = {}
         self._mock_functions: dict[str, Callable[..., Any]] = {}
+        # Loaded records may predate URL-encoded paths. Keep their actual paths
+        # for updates/removal instead of creating a second, stale copy on disk.
+        self._metadata_paths: dict[tuple[str, str], Path] = {}
 
         # Load existing metadata (only if persistence is enabled)
         self._load_metadata()
@@ -124,6 +130,8 @@ class MirroredToolRegistry:
             generator: Optional MockGenerator for dynamic generation
             enable_dynamic: Whether to use dynamic parameter-aware generation
         """
+        metadata.tool_definition = copy.deepcopy(asdict(tool_def))
+
         # Use instance generator if not provided
         if generator is None:
             generator = self.generator
@@ -156,9 +164,6 @@ class MirroredToolRegistry:
 
             mock_function.__name__ = tool_def.name
 
-            # Store locally so callers (e.g. LangChain adapter) can retrieve it
-            self._mock_functions[tool_def.name] = mock_function
-
             # Register in LangGraph registry if configured (for ToolNode awrap_tool_call)
             if self._langgraph_registry is not None:
 
@@ -176,6 +181,10 @@ class MirroredToolRegistry:
                 )
                 logger.debug(f"Registered {tool_def.name} in LangGraph registry")
 
+            # Track ownership only after shared registration succeeds, but before
+            # persistence so a metadata failure can still be rolled back.
+            self._mock_functions[tool_def.name] = mock_function
+
             # Save metadata
             self._save_metadata(metadata)
 
@@ -187,6 +196,13 @@ class MirroredToolRegistry:
         except Exception as e:
             logger.error(f"Failed to register {tool_def.name}: {e}")
             raise
+
+    def get_tool_definition(self, tool_name: str) -> ToolDefinition | None:
+        """Return an independent copy of the original schema and provenance."""
+        metadata = self._metadata_cache.get(tool_name)
+        if metadata is None or metadata.tool_definition is None:
+            return None
+        return ToolDefinition(**copy.deepcopy(metadata.tool_definition))
 
     @property
     def langgraph_registry(self) -> "MockToolsRegistry | None":
@@ -260,12 +276,15 @@ class MirroredToolRegistry:
             True if unregistered, False if not found
         """
         if tool_name not in self._metadata_cache:
+            # Roll back partial registrations only when this mirror owns them.
+            mock_function = self._mock_functions.pop(tool_name, None)
+            if mock_function is not None and self._langgraph_registry is not None:
+                self._langgraph_registry.unregister(tool_name)
             logger.warning(f"Tool {tool_name} not found in registry")
             return False
 
         try:
-            metadata = self._metadata_cache.pop(tool_name)
-            self._mock_functions.pop(tool_name, None)
+            metadata = self._metadata_cache[tool_name]
 
             # Remove metadata file (only if persistence is enabled)
             metadata_file = self._get_metadata_file(metadata.server_name, tool_name)
@@ -276,6 +295,9 @@ class MirroredToolRegistry:
             if self._langgraph_registry is not None:
                 self._langgraph_registry.unregister(tool_name)
 
+            self._metadata_cache.pop(tool_name)
+            self._mock_functions.pop(tool_name, None)
+            self._metadata_paths.pop((metadata.server_name, tool_name), None)
             logger.info(f"Unregistered mirror: {tool_name}")
             return True
 
@@ -295,14 +317,11 @@ class MirroredToolRegistry:
         if self.storage_dir is None:
             return
 
-        # Create server directory
-        server_dir = self.storage_dir / metadata.server_name
-        server_dir.mkdir(exist_ok=True)
-
         # Save metadata file
         metadata_file = self._get_metadata_file(metadata.server_name, metadata.tool_name)
         if metadata_file is None:
             return
+        metadata_file.parent.mkdir(exist_ok=True)
 
         with open(metadata_file, "w") as f:
             json.dump(metadata.to_dict(), f, indent=2)
@@ -327,6 +346,7 @@ class MirroredToolRegistry:
 
                     metadata = MirrorMetadata.from_dict(data)
                     self._metadata_cache[metadata.tool_name] = metadata
+                    self._metadata_paths[(metadata.server_name, metadata.tool_name)] = metadata_file
 
                 except Exception as e:
                     logger.warning(f"Failed to load metadata from {metadata_file}: {e}")
@@ -337,7 +357,14 @@ class MirroredToolRegistry:
         """Get path to metadata file for a tool (None if storage_dir is None)."""
         if self.storage_dir is None:
             return None
-        return self.storage_dir / server_name / f"{tool_name}.json"
+        loaded_path = self._metadata_paths.get((server_name, tool_name))
+        if loaded_path is not None:
+            return loaded_path
+        # Catalog names come from remote data, not filesystem paths.
+        directory = quote(server_name, safe="")
+        if directory in ("", ".", ".."):
+            directory = "_" + directory.replace(".", "%2E")
+        return self.storage_dir / directory / f"{quote(tool_name, safe='')}.json"
 
     def get_server_list(self) -> list[str]:
         """Get list of unique server names with mirrored tools."""
@@ -361,26 +388,29 @@ class MirroredToolRegistry:
 
         if server_name:
             tools_to_clear = [name for name, meta in self._metadata_cache.items() if meta.server_name == server_name]
-
+            server_dirs = set()
+            count = 0
             for tool_name in tools_to_clear:
-                self._metadata_cache.pop(tool_name, None)
-                self._mock_functions.pop(tool_name, None)
-                if self._langgraph_registry is not None:
-                    self._langgraph_registry.unregister(tool_name)
+                metadata_file = self._get_metadata_file(server_name, tool_name)
+                if metadata_file is not None:
+                    server_dirs.add(metadata_file.parent)
+                if self.unregister_mirror(tool_name):
+                    count += 1
 
-            # Remove server directory from disk (only if persistence is enabled)
-            if self.storage_dir is not None:
-                server_dir = self.storage_dir / server_name
-                if server_dir.exists():
-                    shutil.rmtree(server_dir)
+            # Legacy and encoded records can share a directory; delete only this
+            # server's records and remove directories once they are empty.
+            for server_dir in server_dirs:
+                if server_dir.exists() and not any(server_dir.iterdir()):
+                    server_dir.rmdir()
 
-            logger.info(f"Cleared {len(tools_to_clear)} mirrored tools from {server_name}")
-            return len(tools_to_clear)
+            logger.info(f"Cleared {count} mirrored tools from {server_name}")
+            return count
 
         else:
             count = len(self._metadata_cache)
             self._metadata_cache.clear()
             self._mock_functions.clear()
+            self._metadata_paths.clear()
 
             if self._langgraph_registry is not None:
                 self._langgraph_registry.clear()
