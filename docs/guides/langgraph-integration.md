@@ -2,7 +2,7 @@
 
 Per-invocation mocking via `RunnableConfig`—no environment variables, no global state, fully concurrent.
 
-StuntDouble uses LangGraph's native `ToolNode` with an `awrap_tool_call` wrapper for per-invocation mocking.
+StuntDouble uses LangGraph's native `ToolNode` with an `awrap_tool_call` wrapper for async runs and a `wrap_tool_call` wrapper for sync runs for per-invocation mocking.
 
 ---
 
@@ -13,7 +13,7 @@ StuntDouble uses LangGraph's native `ToolNode` with an `awrap_tool_call` wrapper
 │                         LangGraph Per-Invocation Flow                       │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │                                                                             │
-│   graph.invoke(                                                             │
+│   await graph.ainvoke(                                                      │
 │     state,                              ┌─────────────────────────┐         │
 │     config={                            │ Check scenario_metadata │         │
 │       "configurable": {                 └───────────┬─────────────┘         │
@@ -232,6 +232,46 @@ result = await graph.ainvoke(
 )
 ```
 
+### Sync Runs (`graph.invoke()` and `graph.stream()`)
+
+`ToolNode` only uses `awrap_tool_call` on async runs. On sync runs it uses `wrap_tool_call`, and when that is `None` it executes the real tool directly even if `scenario_metadata` is set. Pass `create_sync_mockable_tool_wrapper(...)` as `wrap_tool_call` to mock sync runs. It accepts the same arguments and supports the same sync and async mocks as `create_mockable_tool_wrapper(...)`.
+
+To support both sync and async runs on the same graph, pass both wrappers:
+
+```python
+from langgraph.prebuilt import ToolNode
+from stuntdouble import (
+    MockToolsRegistry,
+    create_mockable_tool_wrapper,
+    create_sync_mockable_tool_wrapper,
+    inject_scenario_metadata,
+)
+
+registry = MockToolsRegistry()
+registry.mock("list_bills").returns({"bills": [{"id": "B001", "amount": 500}]})
+
+builder = StateGraph(MessagesState)
+builder.add_node("agent", agent_node)
+builder.add_node(
+    "tools",
+    ToolNode(
+        tools,
+        wrap_tool_call=create_sync_mockable_tool_wrapper(registry),
+        awrap_tool_call=create_mockable_tool_wrapper(registry),
+    ),
+)
+builder.add_edge(START, "agent")
+builder.add_conditional_edges("agent", tools_condition)
+builder.add_edge("tools", "agent")
+graph = builder.compile()
+
+config = inject_scenario_metadata({}, {"scenario_id": "sync-demo"})
+result = graph.invoke({"messages": [HumanMessage("List my bills")]}, config=config)
+# → Uses mocked list_bills with graph.invoke()
+```
+
+With the default registry, use `sync_mockable_tool_wrapper` as `wrap_tool_call` alongside `mockable_tool_wrapper` as `awrap_tool_call`.
+
 ### API Reference
 
 ```python
@@ -239,10 +279,12 @@ result = await graph.ainvoke(
 from stuntdouble import (
     # Pre-configured wrapper and registry
     mockable_tool_wrapper,             # Ready-to-use awrap_tool_call wrapper
+    sync_mockable_tool_wrapper,        # Ready-to-use wrap_tool_call wrapper
     default_registry,                  # Default MockToolsRegistry instance
 
     # Factory functions
     create_mockable_tool_wrapper,      # Create wrapper with custom registry
+    create_sync_mockable_tool_wrapper, # Create sync wrapper with custom registry
 
     # Mock registration
     MockToolsRegistry,                 # Factory-based mock registration
@@ -273,8 +315,10 @@ from stuntdouble import (
 | Function | Description |
 |----------|-------------|
 | `mockable_tool_wrapper` | Pre-configured wrapper for `ToolNode(tools, awrap_tool_call=...)` using `default_registry` |
-| `default_registry` | Default `MockToolsRegistry` used by `mockable_tool_wrapper` |
+| `sync_mockable_tool_wrapper` | Pre-configured wrapper for `ToolNode(tools, wrap_tool_call=...)` using `default_registry` |
+| `default_registry` | Default `MockToolsRegistry` used by `mockable_tool_wrapper` and `sync_mockable_tool_wrapper` |
 | `create_mockable_tool_wrapper(registry, recorder=, tools=, validate_signatures=, require_mock_when_scenario=, strict_mock_errors=)` | Create wrapper with custom registry, optional recorder, validation, and error-handling controls |
+| `create_sync_mockable_tool_wrapper(registry, recorder=, tools=, validate_signatures=, require_mock_when_scenario=, strict_mock_errors=)` | Create a sync wrapper for `graph.invoke()` and `graph.stream()` with the same options |
 | `default_registry.mock(tool_name)` | Convenience returning `MockBuilder`. Use `mock = default_registry.mock` for shorthand. |
 | `MockBuilder(tool_name, registry)` | Chainable builder: `.when()`, `.returns()`, `.returns_fn()`, `.echoes_input()` |
 | `MockToolsRegistry()` | Create a registry for mock functions |
@@ -334,7 +378,12 @@ Mocks only receive the tool's arguments, so they can't see the ID of the tool ca
    # Or custom registry approach
    wrapper = create_mockable_tool_wrapper(registry)
    ToolNode(tools, awrap_tool_call=wrapper)  # ← Required!
+
+   # Sync runs (graph.invoke() / graph.stream()) use wrap_tool_call instead
+   sync_wrapper = create_sync_mockable_tool_wrapper(registry)
+   ToolNode(tools, wrap_tool_call=sync_wrapper, awrap_tool_call=wrapper)
    ```
+   A `ToolNode` with only `awrap_tool_call` runs the real tools on sync runs.
 
 2. **Check scenario_metadata is passed:**
    ```python

@@ -21,6 +21,15 @@ file records notable unreleased changes and release summaries.
   shared by concurrent runs can be asserted on per run. `CallRecord.to_dict()`
   and `CallRecorder.to_dicts()` export calls as JSON-serializable dicts.
 
+### Fixed
+
+- **Sync graphs now use mocks**: `create_sync_mockable_tool_wrapper(...)` and the
+  pre-configured `sync_mockable_tool_wrapper` return a `ToolNode.wrap_tool_call`
+  wrapper for `graph.invoke()` and `graph.stream()`, with the same arguments and
+  mock support as the async wrapper. Previously `graph.invoke()` ran the real
+  tools even when `scenario_metadata` was set and mocks were registered, because
+  `ToolNode` only consults `awrap_tool_call` on async runs.
+
 ## [2.2.0]
 
 This release brings together the changes since 2.1.2: remote MCP discovery and

@@ -1,19 +1,22 @@
 """
-Mockable tool wrapper for conditional mocking based on scenario_metadata.
+Mockable tool wrappers for conditional mocking based on scenario_metadata.
 
-Provides the create_mockable_tool_wrapper factory function that creates
-a wrapper suitable for use with native ToolNode's awrap_tool_call parameter.
-The wrapper supports both sync and async mock factories, as well as sync and
+Provides create_mockable_tool_wrapper for native ToolNode.awrap_tool_call
+(async runs) and create_sync_mockable_tool_wrapper for native ToolNode.wrap_tool_call
+(sync runs). Both support sync and async mock factories, as well as sync and
 async resolved mock callables.
 """
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -23,6 +26,7 @@ from langchain_core.tools.base import _format_output
 from langgraph.prebuilt.tool_node import (
     AsyncToolCallWrapper,
     ToolCallRequest,
+    ToolCallWrapper,
     msg_content_output,
 )
 from langgraph.types import Command
@@ -94,7 +98,10 @@ def create_mockable_tool_wrapper(
             verification in tests.
 
     Returns:
-        Async wrapper function suitable for native ToolNode.awrap_tool_call
+        Async wrapper function suitable for native ToolNode.awrap_tool_call.
+        ToolNode ignores awrap_tool_call on sync runs (graph.invoke() and
+        graph.stream()) and executes real tools directly. For sync runs, pass
+        create_sync_mockable_tool_wrapper(...) as wrap_tool_call.
 
     Example:
         >>> from langgraph.prebuilt import ToolNode
@@ -337,6 +344,90 @@ def create_mockable_tool_wrapper(
     return mockable_tool_wrapper
 
 
+def create_sync_mockable_tool_wrapper(
+    registry: MockToolsRegistry,
+    *,
+    require_mock_when_scenario: bool = True,
+    strict_mock_errors: bool = False,
+    tools: list[BaseTool] | None = None,
+    validate_signatures: bool = True,
+    recorder: CallRecorder | None = None,
+) -> ToolCallWrapper:
+    """
+    Create a synchronous tool wrapper for conditional mocking based on scenario_metadata.
+
+    Use this wrapper as ToolNode's wrap_tool_call parameter so graph.invoke() and
+    graph.stream() route tool calls to registered mocks. ToolNode only consults
+    awrap_tool_call on async runs, so a ToolNode built with only awrap_tool_call
+    executes the real tools on sync runs. To support both sync and async runs,
+    pass both wrappers::
+
+        async_wrapper = create_mockable_tool_wrapper(registry)
+        sync_wrapper = create_sync_mockable_tool_wrapper(registry)
+        node = ToolNode(tools, wrap_tool_call=sync_wrapper, awrap_tool_call=async_wrapper)
+
+    Accepts the same arguments as create_mockable_tool_wrapper and has the same
+    behavior, including sync and async mock factories and sync and async mocks.
+
+    Args:
+        registry: MockToolsRegistry with registered mock factories. Factories
+            may be sync or async, and may return sync or async mock callables.
+        require_mock_when_scenario: If True (default), raise MissingMockError
+            when scenario_metadata is present but no mock exists for a tool.
+            If False, fall back to executing the real tool.
+        strict_mock_errors: If True, re-raise exceptions from mock resolution
+            and mock execution instead of returning error ToolMessages.
+        tools: Optional list of BaseTool instances used for runtime signature
+            validation when validate_signatures=True.
+        validate_signatures: If True (default) and tools are provided, validate
+            mock signatures at runtime.
+        recorder: Optional CallRecorder for recording tool calls.
+
+    Returns:
+        Sync wrapper function suitable for native ToolNode.wrap_tool_call
+    """
+    async_wrapper = create_mockable_tool_wrapper(
+        registry,
+        require_mock_when_scenario=require_mock_when_scenario,
+        strict_mock_errors=strict_mock_errors,
+        tools=tools,
+        validate_signatures=validate_signatures,
+        recorder=recorder,
+    )
+
+    def sync_mockable_tool_wrapper(
+        request: ToolCallRequest,
+        execute: Callable[[ToolCallRequest], ToolMessage | Command],
+    ) -> ToolMessage | Command:
+        """Run the mockable wrapper to completion for a sync tool call."""
+
+        async def aexecute(req: ToolCallRequest) -> ToolMessage | Command:
+            return execute(req)
+
+        async def call_async() -> ToolMessage | Command:
+            return await async_wrapper(request, aexecute)
+
+        return _run_coroutine_sync(call_async())
+
+    return sync_mockable_tool_wrapper
+
+
+def _run_coroutine_sync(coro: Coroutine[Any, Any, ToolMessage | Command]) -> ToolMessage | Command:
+    """Run a coroutine from sync code, including when the current thread has a running loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+
+    context = copy_context()
+
+    def run_in_thread() -> ToolMessage | Command:
+        return context.run(asyncio.run, coro)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(run_in_thread).result()
+
+
 def _get_configurable_id(request: ToolCallRequest, key: str) -> str | None:
     """Return configurable[key] from the run config as a string, or None if it was not set.
 
@@ -466,9 +557,14 @@ default_registry = MockToolsRegistry()
 # Users can import and use this directly without creating their own registry.
 mockable_tool_wrapper = create_mockable_tool_wrapper(default_registry)
 
+# Pre-configured synchronous wrapper using the default registry.
+sync_mockable_tool_wrapper = create_sync_mockable_tool_wrapper(default_registry)
+
 
 __all__ = [
     "create_mockable_tool_wrapper",
+    "create_sync_mockable_tool_wrapper",
     "default_registry",
     "mockable_tool_wrapper",
+    "sync_mockable_tool_wrapper",
 ]
