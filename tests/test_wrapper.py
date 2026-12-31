@@ -415,6 +415,179 @@ class TestCreateMockableToolWrapper:
         assert isinstance(exc_info.value.__cause__, RuntimeError)
 
 
+class TestSyncMockableToolWrapper:
+    """Tests for create_sync_mockable_tool_wrapper (#108)."""
+
+    def _create_request(self, scenario_metadata: dict | None = None):
+        """Create a mock ToolCallRequest using native LangGraph types."""
+        from langgraph.prebuilt.tool_node import ToolCallRequest
+
+        tool_call = {"name": "test_tool", "args": {"city": "NYC"}, "id": "call-123"}
+        config = {}
+        if scenario_metadata is not None:
+            config = {"configurable": {"scenario_metadata": scenario_metadata}}
+
+        tool = MagicMock()
+        tool.name = "test_tool"
+
+        return ToolCallRequest(
+            tool_call=tool_call,
+            tool=tool,
+            state={},
+            runtime=create_mock_tool_runtime(config),
+        )
+
+    def _graph(self, registry, **wrapper_kwargs):
+        """Build a graph whose single tool runs through the sync mockable wrapper."""
+        from langchain_core.tools import tool
+        from langgraph.graph import END, START, MessagesState, StateGraph
+        from langgraph.prebuilt import ToolNode
+
+        from stuntdouble.wrapper import create_sync_mockable_tool_wrapper
+
+        @tool
+        def charge_card(amount: int) -> str:
+            """Charge a card."""
+            return "REAL tool ran"
+
+        wrapper = create_sync_mockable_tool_wrapper(registry, **wrapper_kwargs)
+        builder = StateGraph(MessagesState)
+        builder.add_node("tools", ToolNode([charge_card], wrap_tool_call=wrapper))
+        builder.add_edge(START, "tools")
+        builder.add_edge("tools", END)
+        return builder.compile()
+
+    def _call(self, amount: int = 50):
+        from langchain_core.messages import AIMessage
+
+        return AIMessage(content="", tool_calls=[{"name": "charge_card", "args": {"amount": amount}, "id": "1"}])
+
+    def test_no_scenario_metadata_calls_execute(self):
+        """Test that without scenario_metadata, the sync execute callback is called."""
+        from langchain_core.messages import ToolMessage
+
+        from stuntdouble import MockToolsRegistry
+        from stuntdouble.wrapper import create_sync_mockable_tool_wrapper
+
+        wrapper = create_sync_mockable_tool_wrapper(MockToolsRegistry())
+        expected = ToolMessage(content="real_result", name="test_tool", tool_call_id="call-123")
+        calls = []
+
+        def mock_execute(req):
+            calls.append(req)
+            return expected
+
+        result = wrapper(self._create_request(), mock_execute)
+
+        assert result == expected
+        assert len(calls) == 1
+
+    def test_with_mock_returns_mocked_result(self):
+        """Test that with scenario_metadata and a mock, the sync wrapper returns the mock result."""
+        from stuntdouble import MockToolsRegistry
+        from stuntdouble.wrapper import create_sync_mockable_tool_wrapper
+
+        registry = MockToolsRegistry()
+        registry.register("test_tool", mock_fn=lambda md: lambda city: {"mocked": True, "city": city})
+        wrapper = create_sync_mockable_tool_wrapper(registry)
+
+        def mock_execute(req):
+            raise AssertionError("Execute should not be called")
+
+        result = wrapper(self._create_request({"mode": "mock"}), mock_execute)
+
+        assert result.status == "success"
+        assert '"mocked": true' in result.content
+        assert '"city": "NYC"' in result.content
+
+    def test_missing_mock_raises_error_in_strict_mode(self):
+        """Test that the sync wrapper raises MissingMockError in strict mode."""
+        from stuntdouble import MissingMockError, MockToolsRegistry
+        from stuntdouble.wrapper import create_sync_mockable_tool_wrapper
+
+        wrapper = create_sync_mockable_tool_wrapper(MockToolsRegistry())
+
+        with pytest.raises(MissingMockError) as exc_info:
+            wrapper(self._create_request({"mode": "mock"}), lambda req: None)
+
+        assert exc_info.value.tool_name == "test_tool"
+
+    def test_graph_invoke_uses_mock_with_scenario_metadata(self):
+        """graph.invoke() uses the mock when scenario_metadata is set and the real tool otherwise."""
+        from stuntdouble import CallRecorder, MockToolsRegistry, inject_scenario_metadata
+
+        registry = MockToolsRegistry()
+        registry.mock("charge_card").returns("mock")
+        recorder = CallRecorder()
+        graph = self._graph(registry, recorder=recorder)
+        config = inject_scenario_metadata({}, {"scenario_id": "s"})
+
+        mocked = graph.invoke({"messages": [self._call()]}, config)["messages"][-1]
+        real = graph.invoke({"messages": [self._call()]})["messages"][-1]
+
+        assert mocked.content == "mock"
+        assert mocked.tool_call_id == "1"
+        assert real.content == "REAL tool ran"
+        assert [(c.tool_name, c.was_mocked, c.scenario_id) for c in recorder.calls] == [
+            ("charge_card", True, "s"),
+            ("charge_card", False, None),
+        ]
+
+    def test_graph_invoke_supports_async_factory_and_async_mock(self):
+        """Sync graphs can use async mock factories and async mock callables."""
+        from stuntdouble import MockToolsRegistry, inject_scenario_metadata
+
+        registry = MockToolsRegistry()
+
+        async def async_factory(scenario_metadata, config=None):
+            await asyncio.sleep(0)
+
+            async def async_mock(amount):
+                await asyncio.sleep(0)
+                return f"async mock {amount}"
+
+            return async_mock
+
+        registry.register("charge_card", mock_fn=async_factory)
+        graph = self._graph(registry)
+
+        result = graph.invoke(
+            {"messages": [self._call()]},
+            inject_scenario_metadata({}, {"scenario_id": "s"}),
+        )
+
+        assert result["messages"][-1].content == "async mock 50"
+
+    def test_graph_invoke_inside_running_event_loop_uses_mock(self):
+        """graph.invoke() called from async code still uses mocks."""
+        from stuntdouble import MockToolsRegistry, inject_scenario_metadata
+
+        registry = MockToolsRegistry()
+        registry.mock("charge_card").returns("mock")
+        graph = self._graph(registry)
+        config = inject_scenario_metadata({}, {"scenario_id": "s"})
+
+        async def invoke_inside_loop():
+            return graph.invoke({"messages": [self._call()]}, config)
+
+        result = asyncio.run(invoke_inside_loop())
+
+        assert result["messages"][-1].content == "mock"
+
+    def test_sync_wrapper_is_used_by_ainvoke_when_no_async_wrapper_is_set(self):
+        """ToolNode falls back to wrap_tool_call for async runs, and the sync wrapper works there."""
+        from stuntdouble import MockToolsRegistry, inject_scenario_metadata
+
+        registry = MockToolsRegistry()
+        registry.mock("charge_card").returns("mock")
+        graph = self._graph(registry)
+        config = inject_scenario_metadata({}, {"scenario_id": "s"})
+
+        result = asyncio.run(graph.ainvoke({"messages": [self._call()]}, config))
+
+        assert result["messages"][-1].content == "mock"
+
+
 class TestMockFactoryErrors:
     """A mock factory that raises during resolution (#58)."""
 
@@ -1176,6 +1349,40 @@ class TestDefaultRegistryAndWrapper:
 
         assert mockable_tool_wrapper is not None
         assert callable(mockable_tool_wrapper)
+
+    def test_sync_mockable_tool_wrapper_exists(self):
+        """Test that sync_mockable_tool_wrapper is available."""
+        from stuntdouble import sync_mockable_tool_wrapper
+
+        assert sync_mockable_tool_wrapper is not None
+        assert callable(sync_mockable_tool_wrapper)
+
+    def test_sync_mockable_tool_wrapper_uses_default_registry(self):
+        """Test that sync_mockable_tool_wrapper uses default_registry."""
+        from langchain_core.messages import ToolMessage
+        from langgraph.prebuilt.tool_node import ToolCallRequest
+
+        from stuntdouble import default_registry, sync_mockable_tool_wrapper
+
+        default_registry.register(
+            "default_registry_sync_tool",
+            mock_fn=lambda md: lambda: {"from_default": True},
+        )
+
+        try:
+            tool_call = {"name": "default_registry_sync_tool", "args": {}, "id": "call-1"}
+            tool = MagicMock()
+            tool.name = "default_registry_sync_tool"
+            runtime = create_mock_tool_runtime({"configurable": {"scenario_metadata": {"mode": "mock"}}})
+            request = ToolCallRequest(tool_call=tool_call, tool=tool, state={}, runtime=runtime)
+
+            result = sync_mockable_tool_wrapper(
+                request,
+                lambda req: ToolMessage(content="real", name="test", tool_call_id="1"),
+            )
+            assert "from_default" in result.content
+        finally:
+            default_registry.unregister("default_registry_sync_tool")
 
     def test_mockable_tool_wrapper_uses_default_registry(self):
         """Test that mockable_tool_wrapper uses default_registry."""

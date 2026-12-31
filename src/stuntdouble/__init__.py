@@ -31,8 +31,10 @@ from stuntdouble.validation import (
 )
 from stuntdouble.wrapper import (
     create_mockable_tool_wrapper,
+    create_sync_mockable_tool_wrapper,
     default_registry,
     mockable_tool_wrapper,
+    sync_mockable_tool_wrapper,
 )
 
 __version__ = _pkg_version("stuntdouble")
@@ -56,6 +58,7 @@ __all__ = [
     "ValueResolver",
     "WhenPredicate",
     "create_mockable_tool_wrapper",
+    "create_sync_mockable_tool_wrapper",
     "default_registry",
     "extract_scenario_metadata_from_config",
     "get_configurable_context",
@@ -64,6 +67,7 @@ __all__ = [
     "mockable_tool_wrapper",
     "register_data_driven",
     "resolve_output",
+    "sync_mockable_tool_wrapper",
     "validate_mock_callable",
     "validate_mock_parameters",
     "validate_mock_signature",

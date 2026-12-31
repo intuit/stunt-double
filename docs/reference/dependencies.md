@@ -65,7 +65,7 @@ dependencies = [
 | Message types | State management compatibility |
 
 **Used by:**
-- `stuntdouble/wrapper.py` — `mockable_tool_wrapper`, `create_mockable_tool_wrapper`
+- `stuntdouble/wrapper.py` — `mockable_tool_wrapper`, `sync_mockable_tool_wrapper`, `create_mockable_tool_wrapper`, `create_sync_mockable_tool_wrapper`
 
 ---
 
